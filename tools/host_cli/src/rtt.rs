@@ -40,6 +40,12 @@ impl RttChannel {
     }
 
     pub fn is_empty<T: TargetAccess + ?Sized>(&self, target: &mut T) -> Result<bool, String> {
+        // `write_offset` (+12) and `read_offset` (+16) are contiguous 32-bit words in `_SEGGER_RTT`.
+        if self.read_offset_ptr == self.write_offset_ptr + 4 {
+            let mut offsets = [0u8; 8];
+            target.read_mem(self.write_offset_ptr, &mut offsets)?;
+            return Ok(offsets[0..4] == offsets[4..8]);
+        }
         let mut wr_bytes = [0u8; 4];
         let mut rd_bytes = [0u8; 4];
         target.read_mem(self.write_offset_ptr, &mut wr_bytes)?;
@@ -53,17 +59,44 @@ impl RttChannel {
         Ok(u32::from_le_bytes(flag_bytes))
     }
 
+    pub fn read_empty_and_flags<T: TargetAccess + ?Sized>(
+        &self,
+        target: &mut T,
+    ) -> Result<(bool, u32), String> {
+        if self.read_offset_ptr == self.write_offset_ptr + 4
+            && self.flags_offset_ptr == self.write_offset_ptr + 8
+        {
+            let mut raw = [0u8; 12];
+            target.read_mem(self.write_offset_ptr, &mut raw)?;
+            let is_empty = raw[0..4] == raw[4..8];
+            let flags = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+            return Ok((is_empty, flags));
+        }
+        Ok((self.is_empty(target)?, self.read_flags(target)?))
+    }
+
     pub fn read<T: TargetAccess + ?Sized>(
         &self,
         target: &mut T,
         buf: &mut [u8],
     ) -> Result<usize, String> {
-        let mut wr_bytes = [0u8; 4];
-        let mut rd_bytes = [0u8; 4];
-        target.read_mem(self.write_offset_ptr, &mut wr_bytes)?;
-        target.read_mem(self.read_offset_ptr, &mut rd_bytes)?;
-        let write = u32::from_le_bytes(wr_bytes) as usize;
-        let read = u32::from_le_bytes(rd_bytes) as usize;
+        let (write, read) = if self.read_offset_ptr == self.write_offset_ptr + 4 {
+            let mut offsets = [0u8; 8];
+            target.read_mem(self.write_offset_ptr, &mut offsets)?;
+            (
+                u32::from_le_bytes(offsets[0..4].try_into().unwrap()) as usize,
+                u32::from_le_bytes(offsets[4..8].try_into().unwrap()) as usize,
+            )
+        } else {
+            let mut wr_bytes = [0u8; 4];
+            let mut rd_bytes = [0u8; 4];
+            target.read_mem(self.write_offset_ptr, &mut wr_bytes)?;
+            target.read_mem(self.read_offset_ptr, &mut rd_bytes)?;
+            (
+                u32::from_le_bytes(wr_bytes) as usize,
+                u32::from_le_bytes(rd_bytes) as usize,
+            )
+        };
 
         if write == read {
             return Ok(0);
@@ -1050,15 +1083,21 @@ pub fn run_rtt(opts: RttOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
             // 4. Poll RTT boot-state and shell-idle control flags on `down_channels[0]`
             if json_events && !dump {
                 if let Some(status_down) = down_channels.first() {
-                    if let Ok(flags) = status_down.read_flags(target.as_mut()) {
+                    if let Ok((status_down_empty, flags)) =
+                        status_down.read_empty_and_flags(target.as_mut())
+                    {
                         if let Some(boot_ev) = boot_status_poller.poll(flags) {
                             emit_json(&boot_ev);
                         }
                         if let (Some(cli_up), Some(cli_down)) = (cli_up_channel, cli_down_channel) {
-                            if let (Ok(up_empty), Ok(down_empty)) = (
-                                cli_up.is_empty(target.as_mut()),
-                                cli_down.is_empty(target.as_mut()),
-                            ) {
+                            let down_res = if std::ptr::eq(status_down, cli_down) {
+                                Ok(status_down_empty)
+                            } else {
+                                cli_down.is_empty(target.as_mut())
+                            };
+                            if let (Ok(up_empty), Ok(down_empty)) =
+                                (cli_up.is_empty(target.as_mut()), down_res)
+                            {
                                 if let Some(epoch) =
                                     shell_idle_poller.poll(flags, up_empty, down_empty)
                                 {
