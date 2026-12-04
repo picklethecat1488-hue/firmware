@@ -5,7 +5,6 @@
 use crate::tracing::{self, controller_context};
 use crate::types::{SensorDirection, SensorMetadata};
 use crate::Sender;
-use core::fmt::Write as _;
 use embassy_sync::blocking_mutex::raw::RawMutex;
 use model::calibration::{ApplyCalibration, Calibration};
 use model::interfaces::ProximitySensor;
@@ -88,7 +87,7 @@ impl PendingCommand {
         subcommand: SensorSubcommand,
         arg1: Option<&str>,
         partition: Option<&str>,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, platform::cli::DefStr> {
         use crate::types::SensorDirection;
         use heapless::String;
 
@@ -96,57 +95,70 @@ impl PendingCommand {
             SensorSubcommand::Status => {
                 let num_readings = if let Some(s) = arg1 {
                     s.parse::<usize>()
-                        .map_err(|_| "Invalid number of readings")?
+                        .map_err(|_| platform::def_str!("Invalid number of readings"))?
                 } else {
                     1
                 };
                 PendingCommand::Status(num_readings)
             }
             SensorSubcommand::CalNear => {
-                let dir_str = arg1.ok_or("Missing direction parameter")?;
+                let dir_str = arg1.ok_or(platform::def_str!("Missing direction parameter"))?;
                 let direction = match dir_str {
                     "north" => SensorDirection::North,
                     "east" => SensorDirection::East,
                     "west" => SensorDirection::West,
-                    _ => return Err("Invalid direction. Expected: north, east, west"),
+                    _ => {
+                        return Err(platform::def_str!(
+                            "Invalid direction. Expected: north, east, west"
+                        ))
+                    }
                 };
                 let part_str = partition.unwrap_or("panic");
                 let mut s = String::new();
                 s.push_str(part_str)
-                    .map_err(|_| "Partition name too long")?;
+                    .map_err(|_| platform::def_str!("Partition name too long"))?;
                 PendingCommand::CalNear {
                     direction,
                     partition: s,
                 }
             }
             SensorSubcommand::CalFar => {
-                let dir_str = arg1.ok_or("Missing direction parameter")?;
+                let dir_str = arg1.ok_or(platform::def_str!("Missing direction parameter"))?;
                 let direction = match dir_str {
                     "north" => SensorDirection::North,
                     "east" => SensorDirection::East,
                     "west" => SensorDirection::West,
-                    _ => return Err("Invalid direction. Expected: north, east, west"),
+                    _ => {
+                        return Err(platform::def_str!(
+                            "Invalid direction. Expected: north, east, west"
+                        ))
+                    }
                 };
                 let part_str = partition.unwrap_or("panic");
                 let mut s = String::new();
                 s.push_str(part_str)
-                    .map_err(|_| "Partition name too long")?;
+                    .map_err(|_| platform::def_str!("Partition name too long"))?;
                 PendingCommand::CalFar {
                     direction,
                     partition: s,
                 }
             }
             SensorSubcommand::CalXTalk => {
-                let dir_str = arg1.ok_or("Missing direction parameter")?;
+                let dir_str = arg1.ok_or(platform::def_str!("Missing direction parameter"))?;
                 let direction = match dir_str {
                     "north" => SensorDirection::North,
                     "east" => SensorDirection::East,
                     "west" => SensorDirection::West,
-                    _ => return Err("Invalid direction. Expected: north, east, west"),
+                    _ => {
+                        return Err(platform::def_str!(
+                            "Invalid direction. Expected: north, east, west"
+                        ))
+                    }
                 };
                 let part_str = partition.unwrap_or("panic");
                 let mut s = String::new();
-                s.push_str(part_str).map_err(|_| "Parameter too long")?;
+                s.push_str(part_str)
+                    .map_err(|_| platform::def_str!("Parameter too long"))?;
                 PendingCommand::CalXTalk {
                     direction,
                     distance_or_partition: s,
@@ -325,7 +337,7 @@ impl<
         Data: Copy + Into<SensorReading>,
         M: embassy_sync::blocking_mutex::raw::RawMutex,
         Pin,
-        Cmd: FromProximityUpdate + Clone + core::fmt::Debug,
+        Cmd: FromProximityUpdate + Clone,
         const SYS_CAP: usize,
     > SensorStateManager<'a, S, Data, M, Pin, Cmd, SYS_CAP>
 {
@@ -442,7 +454,7 @@ impl<
         'a,
         S: ProximitySensor,
         M: embassy_sync::blocking_mutex::raw::RawMutex,
-        Cmd: FromProximityUpdate + Clone + core::fmt::Debug,
+        Cmd: FromProximityUpdate + Clone,
         const SYS_CAP: usize,
     > SensorController<'a, S, M, DummyDataReadyPin, Cmd, ProximityReader, SYS_CAP>
 {
@@ -465,16 +477,19 @@ impl<
 impl<
         'a,
         S: ProximitySensor
-            + ApplyCalibration<Input = SensorReading, Output = SensorReading, Error = &'static str>,
+            + ApplyCalibration<
+                Input = SensorReading,
+                Output = SensorReading,
+                Error = model::calibration::CalibrationError,
+            >,
         M: embassy_sync::blocking_mutex::raw::RawMutex,
         Pin: DataReadyPin,
-        Cmd: FromProximityUpdate + Clone + core::fmt::Debug,
+        Cmd: FromProximityUpdate + Clone,
         Reader: SensorReader<S, Data = SensorReading>,
         const SYS_CAP: usize,
     > SensorController<'a, S, M, Pin, Cmd, Reader, SYS_CAP>
 where
     Reader::Data: Copy + Into<SensorReading>,
-    Reader::Error: core::fmt::Debug,
 {
     /// Creates a generic SensorController.
     pub fn new_generic(
@@ -715,7 +730,7 @@ impl<
         S: ProximitySensor,
         M: embassy_sync::blocking_mutex::raw::RawMutex,
         Pin: DataReadyPin,
-        Cmd: FromProximityUpdate + Clone + core::fmt::Debug,
+        Cmd: FromProximityUpdate + Clone,
         const SYS_CAP: usize,
     > SensorController<'a, S, M, Pin, Cmd, ProximityReader, SYS_CAP>
 {
@@ -755,7 +770,11 @@ impl<
         'a,
         S: ProximitySensor
             + Calibration<Store = model::calibration::Vl53l0xCalibration>
-            + ApplyCalibration<Input = SensorReading, Output = SensorReading, Error = &'static str>,
+            + ApplyCalibration<
+                Input = SensorReading,
+                Output = SensorReading,
+                Error = model::calibration::CalibrationError,
+            >,
         M: embassy_sync::blocking_mutex::raw::RawMutex + 'static,
         Pin,
         Cmd,
@@ -822,7 +841,11 @@ impl<
         'a,
         S: ProximitySensor
             + Calibration
-            + ApplyCalibration<Input = SensorReading, Output = SensorReading, Error = &'static str>,
+            + ApplyCalibration<
+                Input = SensorReading,
+                Output = SensorReading,
+                Error = model::calibration::CalibrationError,
+            >,
         M: embassy_sync::blocking_mutex::raw::RawMutex,
         Pin,
         Cmd,
@@ -831,7 +854,7 @@ impl<
 {
     type Input = SensorReading;
     type Output = SensorReading;
-    type Error = &'static str;
+    type Error = model::calibration::CalibrationError;
 
     #[cfg_attr(
         all(target_arch = "arm", feature = "sensors-core"),
@@ -850,6 +873,13 @@ impl<'a> embedded_cli::arguments::FromArgument<'a> for SensorDirection {
             "west" => Ok(SensorDirection::West),
             _ => Err(embedded_cli::arguments::FromArgumentError {
                 value: arg,
+                #[cfg(all(target_arch = "arm", target_os = "none", feature = "deferred-strings"))]
+                expected: "",
+                #[cfg(not(all(
+                    target_arch = "arm",
+                    target_os = "none",
+                    feature = "deferred-strings"
+                )))]
                 expected: "one of 'north', 'east', or 'west'",
             }),
         }
@@ -881,6 +911,167 @@ subcommand_enum! {
     "Invalid sensor subcommand. Expected: status, cal_near, cal_far, cal_xtalk"
 }
 
+const MAX_SENSOR_COLUMNS: usize = 8;
+const SENSOR_COLUMN_WIDTH: usize = 40;
+
+#[derive(Clone, Copy)]
+enum SensorStatusCell {
+    Unused,
+    Failed,
+    Invalid,
+    Raw(u16),
+    Calibrated { raw: u16, cal: u16 },
+    XTalk { raw: u16, cal: u16, xtalk: u16 },
+}
+
+const fn u16_decimal_digits(v: u16) -> usize {
+    if v >= 10_000 {
+        5
+    } else if v >= 1_000 {
+        4
+    } else if v >= 100 {
+        3
+    } else if v >= 10 {
+        2
+    } else {
+        1
+    }
+}
+
+impl SensorStatusCell {
+    const fn rendered_len(&self) -> usize {
+        match *self {
+            Self::Unused => 0,
+            Self::Failed => 6,
+            Self::Invalid => 7,
+            Self::Raw(raw) => u16_decimal_digits(raw) + 2,
+            Self::Calibrated { raw, cal } => u16_decimal_digits(raw) + u16_decimal_digits(cal) + 12,
+            Self::XTalk { raw, cal, xtalk } => {
+                u16_decimal_digits(raw) + u16_decimal_digits(cal) + u16_decimal_digits(xtalk) + 26
+            }
+        }
+    }
+}
+
+struct SensorStatusHeader<'a> {
+    names: [&'a str; MAX_SENSOR_COLUMNS],
+    count: usize,
+}
+
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+impl defmt::Format for SensorStatusHeader<'_> {
+    fn format(&self, fmt: defmt::Formatter) {
+        defmt::write!(fmt, "\r\n");
+        for idx in 0..self.count {
+            let name = self.names[idx];
+            match name {
+                "north" => defmt::write!(fmt, "north                                   "),
+                "east" => defmt::write!(fmt, "east                                    "),
+                "west" => defmt::write!(fmt, "west                                    "),
+                other => {
+                    defmt::write!(fmt, "{}", other);
+                    let mut pad = SENSOR_COLUMN_WIDTH.saturating_sub(other.len());
+                    while pad >= 8 {
+                        defmt::write!(fmt, "        ");
+                        pad -= 8;
+                    }
+                    while pad > 0 {
+                        defmt::write!(fmt, " ");
+                        pad -= 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
+impl core::fmt::Display for SensorStatusHeader<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("\r\n")?;
+        for idx in 0..self.count {
+            let name = self.names[idx];
+            f.write_str(name)?;
+            let mut pad = SENSOR_COLUMN_WIDTH.saturating_sub(name.len());
+            while pad >= 8 {
+                f.write_str("        ")?;
+                pad -= 8;
+            }
+            while pad > 0 {
+                f.write_str(" ")?;
+                pad -= 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct SensorStatusRow {
+    cells: [SensorStatusCell; MAX_SENSOR_COLUMNS],
+    count: usize,
+}
+
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+impl defmt::Format for SensorStatusRow {
+    fn format(&self, fmt: defmt::Formatter) {
+        for idx in 0..self.count {
+            let cell = self.cells[idx];
+            match cell {
+                SensorStatusCell::Unused => {}
+                SensorStatusCell::Failed => defmt::write!(fmt, "FAILED"),
+                SensorStatusCell::Invalid => defmt::write!(fmt, "INVALID"),
+                SensorStatusCell::Raw(raw) => defmt::write!(fmt, "{}mm", raw),
+                SensorStatusCell::Calibrated { raw, cal } => {
+                    defmt::write!(fmt, "{}mm (cal: {}mm)", raw, cal)
+                }
+                SensorStatusCell::XTalk { raw, cal, xtalk } => {
+                    defmt::write!(fmt, "{}mm (cal: {}mm, xtalk: {}mMCPS)", raw, cal, xtalk)
+                }
+            }
+            let mut pad = SENSOR_COLUMN_WIDTH.saturating_sub(cell.rendered_len());
+            while pad >= 8 {
+                defmt::write!(fmt, "        ");
+                pad -= 8;
+            }
+            while pad > 0 {
+                defmt::write!(fmt, " ");
+                pad -= 1;
+            }
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
+impl core::fmt::Display for SensorStatusRow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for idx in 0..self.count {
+            let cell = self.cells[idx];
+            match cell {
+                SensorStatusCell::Unused => {}
+                SensorStatusCell::Failed => f.write_str("FAILED")?,
+                SensorStatusCell::Invalid => f.write_str("INVALID")?,
+                SensorStatusCell::Raw(raw) => core::write!(f, "{}mm", raw)?,
+                SensorStatusCell::Calibrated { raw, cal } => {
+                    core::write!(f, "{}mm (cal: {}mm)", raw, cal)?
+                }
+                SensorStatusCell::XTalk { raw, cal, xtalk } => {
+                    core::write!(f, "{}mm (cal: {}mm, xtalk: {}mMCPS)", raw, cal, xtalk)?
+                }
+            }
+            let mut pad = SENSOR_COLUMN_WIDTH.saturating_sub(cell.rendered_len());
+            while pad >= 8 {
+                f.write_str("        ")?;
+                pad -= 8;
+            }
+            while pad > 0 {
+                f.write_str(" ")?;
+                pad -= 1;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Processes sensor-specific CLI subcommands by validating and delegating.
 pub async fn handle_sensor_cli<
     W: embedded_io::Write<Error = E>,
@@ -892,10 +1083,10 @@ pub async fn handle_sensor_cli<
     arg1: Option<&str>,
     partition: Option<&str>,
     writer: &mut embedded_cli::writer::Writer<'_, W, E>,
-) -> Result<(), &'static str> {
+) -> Result<(), platform::cli::DefStr> {
     use crate::ProximityReader as _;
     let command = PendingCommand::parse(
-        subcommand.ok_or("Missing sensor subcommand")?,
+        subcommand.ok_or(platform::def_str!("Missing sensor subcommand"))?,
         arg1,
         partition,
     )?;
@@ -905,32 +1096,6 @@ pub async fn handle_sensor_cli<
 
     match command {
         PendingCommand::Status(num_readings) => {
-            struct WriteBuffer<'a> {
-                buf: &'a mut [u8],
-                len: usize,
-            }
-
-            impl<'a> WriteBuffer<'a> {
-                fn new(buf: &'a mut [u8]) -> Self {
-                    Self { buf, len: 0 }
-                }
-
-                fn as_str(&self) -> &str {
-                    core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
-                }
-            }
-
-            impl<'a> core::fmt::Write for WriteBuffer<'a> {
-                fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                    let bytes = s.as_bytes();
-                    let remaining = self.buf.len() - self.len;
-                    let to_copy = core::cmp::min(bytes.len(), remaining);
-                    self.buf[self.len..self.len + to_copy].copy_from_slice(&bytes[..to_copy]);
-                    self.len += to_copy;
-                    Ok(())
-                }
-            }
-
             let proximity_cal = (|| {
                 let resolved = resolver.resolve_partition(None).ok()?;
                 let (map_fs, flash_ptr) = match resolved {
@@ -953,17 +1118,25 @@ pub async fn handle_sensor_cli<
                 )
             })();
 
-            let _ = core::writeln!(writer);
-            // Print headers
-            for named in resolver.sensors() {
-                let _ = core::write!(writer, "{:<40}", named.name);
+            let header_sensors = resolver.sensors();
+            let header_count = core::cmp::min(header_sensors.len(), MAX_SENSOR_COLUMNS);
+            let mut header_names = [""; MAX_SENSOR_COLUMNS];
+            for (idx, named) in header_sensors.iter().take(header_count).enumerate() {
+                header_names[idx] = named.name;
             }
-            let _ = core::writeln!(writer);
+            platform::cli_writeln!(
+                writer,
+                "{}",
+                SensorStatusHeader {
+                    names: header_names,
+                    count: header_count,
+                }
+            );
 
             for _ in 0..num_readings {
                 let sensors = resolver.sensors();
-                let count = core::cmp::min(sensors.len(), 8);
-                let mut readings = [Err(PeripheralError::DeviceNotAvailable); 8];
+                let count = core::cmp::min(sensors.len(), MAX_SENSOR_COLUMNS);
+                let mut readings = [Err(PeripheralError::DeviceNotAvailable); MAX_SENSOR_COLUMNS];
 
                 for (i, named) in sensors.iter().take(count).enumerate() {
                     let sensor = unsafe { &mut *named.device };
@@ -979,6 +1152,7 @@ pub async fn handle_sensor_cli<
                     };
                 }
 
+                let mut cells = [SensorStatusCell::Unused; MAX_SENSOR_COLUMNS];
                 for (i, named) in sensors.iter().take(count).enumerate() {
                     let dist = readings[i];
                     let direction = match named.name {
@@ -988,9 +1162,7 @@ pub async fn handle_sensor_cli<
                         _ => None,
                     };
 
-                    let mut val_buf = [0u8; 64];
-                    let mut val_writer = WriteBuffer::new(&mut val_buf);
-                    match dist {
+                    cells[i] = match dist {
                         Ok(reading) => match reading {
                             SensorReading::Proximity(d) => {
                                 let cal_reading = if let (Some(dir), Some(cal)) =
@@ -1012,31 +1184,23 @@ pub async fn handle_sensor_cli<
                                     0
                                 };
                                 if xtalk > 0 {
-                                    let _ = core::write!(
-                                        &mut val_writer,
-                                        "{}mm (cal: {}mm, xtalk: {}mMCPS)",
-                                        d,
-                                        cal_d,
-                                        xtalk
-                                    );
+                                    SensorStatusCell::XTalk {
+                                        raw: d,
+                                        cal: cal_d,
+                                        xtalk,
+                                    }
                                 } else if cal_d != d {
-                                    let _ =
-                                        core::write!(&mut val_writer, "{}mm (cal: {}mm)", d, cal_d);
+                                    SensorStatusCell::Calibrated { raw: d, cal: cal_d }
                                 } else {
-                                    let _ = core::write!(&mut val_writer, "{}mm", d);
+                                    SensorStatusCell::Raw(d)
                                 }
                             }
-                            SensorReading::Invalid => {
-                                let _ = core::write!(&mut val_writer, "INVALID");
-                            }
+                            SensorReading::Invalid => SensorStatusCell::Invalid,
                         },
-                        Err(_) => {
-                            let _ = core::write!(&mut val_writer, "FAILED");
-                        }
-                    }
-                    let _ = core::write!(writer, "{:<40}", val_writer.as_str());
+                        Err(_) => SensorStatusCell::Failed,
+                    };
                 }
-                let _ = core::writeln!(writer);
+                platform::cli_writeln!(writer, "{}", SensorStatusRow { cells, count });
             }
             Ok(())
         }
@@ -1051,9 +1215,9 @@ pub async fn handle_sensor_cli<
             };
 
             let name = match direction {
-                SensorDirection::North => "North",
-                SensorDirection::East => "East",
-                SensorDirection::West => "West",
+                SensorDirection::North => platform::def_str!("North"),
+                SensorDirection::East => platform::def_str!("East"),
+                SensorDirection::West => platform::def_str!("West"),
             };
 
             let sensor_ctrl = resolver.resolve_sensor(Some(dir_str))?;
@@ -1085,13 +1249,15 @@ pub async fn handle_sensor_cli<
                     if d < MAX_CALIBRATION_RAW_MM {
                         d
                     } else {
-                        return Err("Target too far for cover calibration");
+                        return Err(platform::def_str!("Target too far for cover calibration"));
                     }
                 }
-                SensorReading::Invalid => return Err("Sensor disconnected or invalid reading"),
+                SensorReading::Invalid => {
+                    return Err(platform::def_str!("Sensor disconnected or invalid reading"))
+                }
             };
 
-            let _ = core::writeln!(
+            platform::cli_writeln!(
                 writer,
                 "\r\nCalibrating cover (near) for {} sensor: Raw distance = {} mm",
                 name,
@@ -1100,7 +1266,11 @@ pub async fn handle_sensor_cli<
 
             let (map_fs, flash_ptr) = match resolver.resolve_partition(Some(partition.as_str()))? {
                 crate::ResolvedPartition::Map(fs, ptr) => (fs, ptr),
-                _ => return Err("Requested partition is not a map filesystem"),
+                _ => {
+                    return Err(platform::def_str!(
+                        "Requested partition is not a map filesystem"
+                    ))
+                }
             };
             let flash_ref = unsafe { &mut *flash_ptr };
             let mut async_flash = BlockingAsyncFlash(flash_ref);
@@ -1132,9 +1302,9 @@ pub async fn handle_sensor_cli<
             )
             .map(|_| {
                 let _ = sensor_ctrl.update_calibration(&proximity_cal);
-                let _ = core::writeln!(writer, "Saved cover calibration for {} to flash.", name);
+                platform::cli_writeln!(writer, "Saved cover calibration for {} to flash.", name);
             })
-            .map_err(|_| "Error saving calibration to flash")
+            .map_err(|_| platform::def_str!("Error saving calibration to flash"))
         }
         PendingCommand::CalFar {
             direction,
@@ -1147,9 +1317,9 @@ pub async fn handle_sensor_cli<
             };
 
             let name = match direction {
-                SensorDirection::North => "North",
-                SensorDirection::East => "East",
-                SensorDirection::West => "West",
+                SensorDirection::North => platform::def_str!("North"),
+                SensorDirection::East => platform::def_str!("East"),
+                SensorDirection::West => platform::def_str!("West"),
             };
 
             let sensor_ctrl = resolver.resolve_sensor(Some(dir_str))?;
@@ -1181,13 +1351,15 @@ pub async fn handle_sensor_cli<
                     if d < MAX_CALIBRATION_RAW_MM {
                         d
                     } else {
-                        return Err("Target too far for 100mm calibration");
+                        return Err(platform::def_str!("Target too far for 100mm calibration"));
                     }
                 }
-                SensorReading::Invalid => return Err("Sensor disconnected or invalid reading"),
+                SensorReading::Invalid => {
+                    return Err(platform::def_str!("Sensor disconnected or invalid reading"))
+                }
             };
 
-            let _ = core::writeln!(
+            platform::cli_writeln!(
                 writer,
                 "\r\nCalibrating 100mm (far) for {} sensor: Raw distance = {} mm",
                 name,
@@ -1196,7 +1368,11 @@ pub async fn handle_sensor_cli<
 
             let (map_fs, flash_ptr) = match resolver.resolve_partition(Some(partition.as_str()))? {
                 crate::ResolvedPartition::Map(fs, ptr) => (fs, ptr),
-                _ => return Err("Requested partition is not a map filesystem"),
+                _ => {
+                    return Err(platform::def_str!(
+                        "Requested partition is not a map filesystem"
+                    ))
+                }
             };
             let flash_ref = unsafe { &mut *flash_ptr };
             let mut async_flash = BlockingAsyncFlash(flash_ref);
@@ -1228,9 +1404,9 @@ pub async fn handle_sensor_cli<
             )
             .map(|_| {
                 let _ = sensor_ctrl.update_calibration(&proximity_cal);
-                let _ = core::writeln!(writer, "Saved 100mm calibration for {} to flash.", name);
+                platform::cli_writeln!(writer, "Saved 100mm calibration for {} to flash.", name);
             })
-            .map_err(|_| "Error saving calibration to flash")
+            .map_err(|_| platform::def_str!("Error saving calibration to flash"))
         }
         PendingCommand::CalXTalk {
             direction,
@@ -1243,9 +1419,9 @@ pub async fn handle_sensor_cli<
             };
 
             let name = match direction {
-                SensorDirection::North => "North",
-                SensorDirection::East => "East",
-                SensorDirection::West => "West",
+                SensorDirection::North => platform::def_str!("North"),
+                SensorDirection::East => platform::def_str!("East"),
+                SensorDirection::West => platform::def_str!("West"),
             };
 
             let cal_distance = distance_or_partition.parse::<u16>().unwrap_or(100);
@@ -1275,17 +1451,21 @@ pub async fn handle_sensor_cli<
 
             let d_val = match d_raw {
                 SensorReading::Proximity(d) => d,
-                SensorReading::Invalid => return Err("Sensor disconnected or invalid reading"),
+                SensorReading::Invalid => {
+                    return Err(platform::def_str!("Sensor disconnected or invalid reading"))
+                }
             };
 
             if d_val >= cal_distance {
-                let _ = core::writeln!(
+                platform::cli_writeln!(
                     writer,
                     "Error: Measured distance ({} mm) must be less than calibration distance ({} mm) to calculate crosstalk.",
                     d_val,
                     cal_distance
                 );
-                return Err("Measured distance must be less than calibration distance");
+                return Err(platform::def_str!(
+                    "Measured distance must be less than calibration distance"
+                ));
             }
 
             // Calculate crosstalk rate in milli-MCPS:
@@ -1294,7 +1474,7 @@ pub async fn handle_sensor_cli<
             let xtalk_m_mcps =
                 ((peak_rate_raw as u32 * 1000 * diff as u32) / (128 * cal_distance as u32)) as u16;
 
-            let _ = core::writeln!(
+            platform::cli_writeln!(
                 writer,
                 "\r\nCalibrating crosstalk for {} sensor: Raw distance = {} mm, Peak Rate = {}, Calculated Crosstalk = {} mMCPS",
                 name,
@@ -1308,7 +1488,11 @@ pub async fn handle_sensor_cli<
                 .or_else(|_| resolver.resolve_partition(None))?
             {
                 crate::ResolvedPartition::Map(fs, ptr) => (fs, ptr),
-                _ => return Err("Requested partition is not a map filesystem"),
+                _ => {
+                    return Err(platform::def_str!(
+                        "Requested partition is not a map filesystem"
+                    ))
+                }
             };
             let flash_ref = unsafe { &mut *flash_ptr };
             let mut async_flash = BlockingAsyncFlash(flash_ref);
@@ -1340,14 +1524,14 @@ pub async fn handle_sensor_cli<
             )
             .map(|_| {
                 let _ = sensor_ctrl.update_calibration(&proximity_cal);
-                let _ = core::writeln!(
+                platform::cli_writeln!(
                     writer,
                     "Saved crosstalk calibration for {} to flash ({} mMCPS).",
                     name,
                     xtalk_m_mcps
                 );
             })
-            .map_err(|_| "Error saving calibration to flash")
+            .map_err(|_| platform::def_str!("Error saving calibration to flash"))
         }
     }
 }
@@ -1452,38 +1636,33 @@ impl<MutexRaw: RawMutex + 'static, const S_CAP: usize, const N: usize>
         if prev_state != new_state {
             #[cfg(all(target_arch = "arm", target_os = "none"))]
             {
-                let dir_str = match direction {
-                    model::types::Direction::North => "North",
-                    model::types::Direction::East => "East",
-                    model::types::Direction::West => "West",
-                };
                 use platform::gesture_detector::ProximityState;
                 match new_state {
                     ProximityState::OutOfRange => {
                         defmt::info!(
                             "GestureDetector {} sensor: OUT OF RANGE ({} mm)",
-                            dir_str,
+                            direction,
                             distance_mm
                         );
                     }
                     ProximityState::InRange => {
                         defmt::info!(
                             "GestureDetector {} sensor: IN RANGE ({} mm)",
-                            dir_str,
+                            direction,
                             distance_mm
                         );
                     }
                     ProximityState::Near => {
                         defmt::info!(
                             "GestureDetector {} sensor: NEAR ({} mm)",
-                            dir_str,
+                            direction,
                             distance_mm
                         );
                     }
                     ProximityState::Down => {
                         defmt::info!(
                             "GestureDetector {} sensor: DOWN ({} mm)",
-                            dir_str,
+                            direction,
                             distance_mm
                         );
                     }

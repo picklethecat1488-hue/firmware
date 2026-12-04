@@ -26,9 +26,6 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 }
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]
-use core::fmt::Write as FmtWrite;
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
 controller::declare_active_shell_commands! {
     CarrierBoardCli (CarrierBoardCliProcessor)
 }
@@ -41,33 +38,56 @@ async fn carrier_shell_main_task(spawner: Spawner) {
     // Initialize board peripherals using the unified Carrier Board 2.0 BSP configuration
     let mut board = app::Board::init().await;
 
+    // Route defmt logs and deferred CLI output to RTT
+    platform::defmt_logger::DefmtLogger::set_writer(&platform::defmt_logger::DEFAULT_RTT_WRITER);
+
     let writer = platform::rtt::RttTxWriter;
 
-    let mut cli: embedded_cli::cli::Cli<
-        platform::rtt::RttTxWriter,
+    let Ok(mut cli): Result<
+        embedded_cli::cli::Cli<platform::rtt::RttTxWriter, core::convert::Infallible, _, _>,
         core::convert::Infallible,
-        _,
-        _,
     > = CliBuilder::default()
         .writer(writer)
         .prompt("\r\nshell> ")
-        .build()
-        .map_err(|_| ())
-        .unwrap();
+        .build();
 
-    // Print welcome banner using the CLI's internal writer
+    // Print welcome banner (deferred to .defmt under `deferred-strings`)
     let _ = cli.write(|writer| {
-        let _ = core::writeln!(writer, "{}", app::CARRIER_BOARD_BANNER);
-        let _ = core::writeln!(writer, "Type 'help' to print usage.");
+        platform::cli_writeln!(
+            writer,
+            r#"
++------------------------------------------------------------------+
+|                                                                  |
+|                             /\                                   |
+|                | \         /  \         / |                      |
+|                |  \       / /\ \       /  |                      |
+|                |   \     / /  \ \     /   |                      |
+|                |    \   /_/ /\ \_\   /    |                      |
+|                 \    \    / /\ \    /    /                       |
+|                  \    \  /_/  \_\  /    /                        |
+|                   \    \          /    /                         |
+|                    \    \   /\   /    /                          |
+|                     \    \_/  \_/    /                           |
+|                      \              /                            |
+|                       \____________/                             |
+|                                                                  |
+|                ANTIGRAVITY // CARRIER BOARD 2.0                  |
+|                 NXP MCX N947 DUAL CORTEX-M33                     |
++------------------------------------------------------------------+
+"#
+        );
+        platform::cli_writeln!(writer, "Type 'help' to print usage.");
         Ok(())
     });
 
     // Retrieve peripherals and store board in global OnceLock static
     let peripherals = board.take_peripherals();
     if app::BOARD.set(board).is_err() {
-        panic!("Failed to set Carrier Board BOARD static");
+        platform::target_panic!("Failed to set Carrier Board BOARD static");
     }
-    let board_ref = app::BOARD.get().unwrap();
+    let Some(board_ref) = app::BOARD.get() else {
+        platform::target_panic!("Carrier Board BOARD static not initialized");
+    };
 
     // Initialize board subcontrollers
     let mut controllers = app::init_controllers(board_ref, peripherals).await;
@@ -98,9 +118,12 @@ async fn carrier_shell_main_task(spawner: Spawner) {
 #[cortex_m_rt::entry]
 fn main() -> ! {
     let spawner_c0 = app::spawner_core0();
-    spawner_c0
+    if spawner_c0
         .spawn(carrier_shell_main_task(spawner_c0))
-        .unwrap();
+        .is_err()
+    {
+        platform::target_panic!("Failed to spawn carrier_shell_main_task");
+    }
     app::run_executor(platform::types::CpuId::Core0);
 }
 

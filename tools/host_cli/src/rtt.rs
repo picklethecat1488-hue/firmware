@@ -835,6 +835,32 @@ pub fn run_rtt(opts: RttOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
                                             device_ts_sec.map(|ts_sec| ts_sec * 1_000_000.0);
                                         let raw_msg = frame.display_message().to_string();
 
+                                        // `defmt::println!` frames (`frame.level().is_none()`) carry
+                                        // deferred target CLI responses (`platform::cli_writeln!`).
+                                        if frame.level().is_none() {
+                                            if let Some(ref mut lw) = log_file_writer {
+                                                use std::io::Write as _;
+                                                let _ = writeln!(lw, "{}", raw_msg);
+                                                let _ = lw.flush();
+                                            }
+                                            if json_events {
+                                                for cli_ev in
+                                                    host_cli::decode_defmt_println_to_cli_events(
+                                                        &raw_msg,
+                                                    )
+                                                {
+                                                    emit_json(&cli_ev);
+                                                }
+                                            } else if log_file_writer.is_none() {
+                                                if !stdout_at_bol {
+                                                    println!();
+                                                }
+                                                println!("{}", raw_msg);
+                                                stdout_at_bol = true;
+                                            }
+                                            continue;
+                                        }
+
                                         if json_events {
                                             for trace_ev in live_trace_processor
                                                 .process_defmt_frame(
@@ -1095,12 +1121,18 @@ pub fn run_rtt(opts: RttOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
                             } else {
                                 cli_down.is_empty(target.as_mut())
                             };
-                            if let (Ok(up_empty), Ok(down_empty)) =
-                                (cli_up.is_empty(target.as_mut()), down_res)
+                            let defmt_res = match defmt_channel {
+                                Some(ch) => ch.is_empty(target.as_mut()),
+                                None => Ok(true),
+                            };
+                            if let (Ok(up_empty), Ok(defmt_empty), Ok(down_empty)) =
+                                (cli_up.is_empty(target.as_mut()), defmt_res, down_res)
                             {
-                                if let Some(epoch) =
-                                    shell_idle_poller.poll(flags, up_empty, down_empty)
-                                {
+                                if let Some(epoch) = shell_idle_poller.poll(
+                                    flags,
+                                    up_empty && defmt_empty,
+                                    down_empty,
+                                ) {
                                     emit_json(&cli_chunk_parser.on_shell_idle(epoch));
                                 }
                             }

@@ -3,6 +3,7 @@ use crate::types::*;
 /// A telemetry record wrapper for the system.
 #[derive(Clone, Copy, PartialEq, Eq, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub enum TelemetryRecord {
     /// Battery status.
     #[n(0)]
@@ -142,13 +143,6 @@ impl TelemetryRecord {
             12 => "PeriodicInterval",
             _ => "Unknown",
         }
-    }
-}
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-impl core::fmt::Debug for TelemetryRecord {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("TelemetryRecord")
     }
 }
 

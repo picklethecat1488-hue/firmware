@@ -10,6 +10,9 @@ extern crate self as platform;
 pub mod cli;
 
 #[doc(hidden)]
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+pub use defmt;
+#[doc(hidden)]
 pub use embedded_cli;
 #[doc(hidden)]
 pub use embedded_io;

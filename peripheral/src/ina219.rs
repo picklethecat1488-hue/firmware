@@ -13,7 +13,7 @@ use model::{
 macro_rules! log_warn {
     ($fmt:literal $(, $arg:expr)*) => {
         #[cfg(all(target_arch = "arm", target_os = "none"))]
-        defmt::warn!($fmt, "INA219" $(, $arg)*);
+        defmt::warn!($fmt $(, $arg)*);
     };
 }
 
@@ -144,9 +144,9 @@ impl<I: I2c> PowerSensor for Ina219<I> {
         let res = self.read_register(Register::CURRENT).await;
         if let Err(ref _e) = res {
             log_warn!(
-                "{}: Failed to read current register at address 0x{:02x}: {:?}",
+                "INA219: Failed to read current register at address 0x{:02x}: {:?}",
                 self.address,
-                defmt::Debug2Format(_e)
+                _e
             );
         }
         let val = res? as i16;
@@ -179,9 +179,9 @@ impl<I: I2c> PowerSensor for Ina219<I> {
         let res = self.read_register(Register::BUS_VOLTAGE).await;
         if let Err(ref _e) = res {
             log_warn!(
-                "{}: Failed to read voltage register at address 0x{:02x}: {:?}",
+                "INA219: Failed to read voltage register at address 0x{:02x}: {:?}",
                 self.address,
-                defmt::Debug2Format(_e)
+                _e
             );
         }
         let reg_val = res?;
