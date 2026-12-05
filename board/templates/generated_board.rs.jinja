@@ -71,7 +71,8 @@ macro_rules! emit_{{ name }}_project_metadata {
             telemetry_start: $crate::{{ name }}::Board::TELEMETRY_PARTITION_START,
             telemetry_end: $crate::{{ name }}::Board::TELEMETRY_PARTITION_END,
             metadata_start: $crate::{{ name }}::Board::METADATA_PARTITION_START,
-            metadata_end: $crate::{{ name }}::Board::METADATA_PARTITION_END
+            metadata_end: $crate::{{ name }}::Board::METADATA_PARTITION_END,
+            streams: {{ streams_expr }}
         }
     };
 }

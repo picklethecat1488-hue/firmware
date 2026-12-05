@@ -14,6 +14,29 @@ fn test_autodetect_project_info() {
     let elf_meta_bin_path = temp_dir.join("project_metadata_elf.bin");
     let bin_path = temp_dir.join("dummy_bin");
 
+    const RP_STREAMS: &[platform::types::StreamMetadata<'static>] = &[
+        platform::types::StreamMetadata {
+            id: 0,
+            name: "defmt",
+            protocol_version: 1,
+            direction: platform::types::WireStreamDirection::Up,
+            encoding: platform::types::WireStreamEncoding::Defmt,
+            transports: &[platform::types::WireTransportKind::Swd],
+            up_size: Some(32768),
+            down_size: None,
+        },
+        platform::types::StreamMetadata {
+            id: 1,
+            name: "cli",
+            protocol_version: 1,
+            direction: platform::types::WireStreamDirection::UpDown,
+            encoding: platform::types::WireStreamEncoding::Utf8,
+            transports: &[platform::types::WireTransportKind::Swd],
+            up_size: Some(4096),
+            down_size: Some(512),
+        },
+    ];
+
     let (writer, elf_writer) = platform::types::ProjectMetadata::serialize_pair(
         "rp2040",
         "rp2040_flash_2mb",
@@ -30,6 +53,7 @@ fn test_autodetect_project_info() {
         192 * 1024,
         0x101B0000,
         64 * 1024,
+        RP_STREAMS,
     );
     let (release_writer, _) = platform::types::ProjectMetadata::serialize_pair(
         "rp2040",
@@ -47,6 +71,7 @@ fn test_autodetect_project_info() {
         192 * 1024,
         0x101B0000,
         64 * 1024,
+        RP_STREAMS,
     );
     let (perf_writer, _) = platform::types::ProjectMetadata::serialize_pair(
         "rp2040",
@@ -64,6 +89,7 @@ fn test_autodetect_project_info() {
         192 * 1024,
         0x101B0000,
         64 * 1024,
+        RP_STREAMS,
     );
     let len = writer.len;
     fs::write(&meta_bin_path, &writer.buf[..len]).unwrap();
@@ -143,11 +169,43 @@ fn test_autodetect_project_info() {
             64 * 1024,
             0x001E_0000,
             32 * 1024,
+            &[platform::types::StreamMetadata {
+                id: 0,
+                name: "defmt",
+                protocol_version: 1,
+                direction: platform::types::WireStreamDirection::Up,
+                encoding: platform::types::WireStreamEncoding::Defmt,
+                transports: &[
+                    platform::types::WireTransportKind::Swd,
+                    platform::types::WireTransportKind::Uart,
+                    platform::types::WireTransportKind::Ble,
+                ],
+                up_size: Some(20480),
+                down_size: None,
+            }],
         );
     let other_chip_tbl = tool_common::DeferredElfTable::decode_bytes(
         &other_chip_elf_writer.buf[..other_chip_elf_writer.len],
     )
     .unwrap();
+    assert_eq!(other_chip_tbl.streams.len(), 1);
+    assert_eq!(
+        other_chip_tbl.streams[0].transports,
+        vec![
+            platform::types::WireTransportKind::Swd,
+            platform::types::WireTransportKind::Uart,
+            platform::types::WireTransportKind::Ble,
+        ]
+    );
+    assert_eq!(info.streams.len(), 2);
+    assert!(info.supports_transport(platform::types::WireTransportKind::Swd));
+    assert!(!info.supports_transport(platform::types::WireTransportKind::Ble));
+    assert_eq!(
+        info.stream_by_name("cli").unwrap().direction,
+        platform::types::WireStreamDirection::UpDown
+    );
+    assert_eq!(info.stream_by_name("cli").unwrap().down_size, Some(512));
+    assert_eq!(info.stream_by_name("defmt").unwrap().down_size, None);
     assert!(
         info.decode_target_bytes(
             &other_chip_writer.buf[..other_chip_writer.len],
