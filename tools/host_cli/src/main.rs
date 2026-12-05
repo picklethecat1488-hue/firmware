@@ -3,7 +3,8 @@
 use clap::{Args, Parser, Subcommand};
 use host_cli::{
     run_boot_status, run_wire_session, tracing, StreamSelection, TransportSelection,
-    WireSessionOptions, DEFAULT_WIRE_UART_BAUD,
+    WireAttachBehavior, WireEndpointConfig, WireOutputConfig, WireSessionOptions,
+    WireTargetMetadata, DEFAULT_WIRE_UART_BAUD,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -270,28 +271,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let speed = resolve_probe_speed(cli.speed);
 
     run_wire_session(WireSessionOptions {
-        chip: &chip,
-        project_info: project_info.as_ref(),
-        table: table.as_ref(),
-        elf_path,
-        dump: cli.dump,
-        raw: cli.raw,
-        dump_wire: cli.dump_wire,
-        reset: cli.reset,
-        gdb_bridge: cli.gdb_bridge.as_deref(),
-        json_events: cli.json_events,
-        show_raw_cli: cli.show_raw_cli,
-        spinner: &spinner,
-        streams: cli.streams,
-        transport: cli.transport,
-        serial_port: cli.serial_port.as_deref(),
-        baud: cli.baud,
-        ble_device: cli.ble_device.as_deref(),
-        requested_mtu: cli.mtu,
-        trace: cli.trace.is_some(),
-        duration: cli.duration,
-        speed,
-        log_file: cli.log_file.as_deref(),
+        target: WireTargetMetadata {
+            chip: &chip,
+            project_info: project_info.as_ref(),
+            table: table.as_ref(),
+            elf_path,
+        },
+        endpoint: WireEndpointConfig {
+            transport: cli.transport,
+            streams: cli.streams,
+            gdb_bridge: cli.gdb_bridge.as_deref(),
+            speed,
+            serial_port: cli.serial_port.as_deref(),
+            baud: cli.baud,
+            ble_device: cli.ble_device.as_deref(),
+            requested_mtu: cli.mtu,
+        },
+        behavior: WireAttachBehavior {
+            reset: cli.reset,
+            dump: cli.dump,
+            dump_wire: cli.dump_wire,
+            raw: cli.raw,
+            duration: cli.duration,
+        },
+        output: WireOutputConfig {
+            json_events: cli.json_events,
+            show_raw_cli: cli.show_raw_cli,
+            trace: cli.trace.is_some(),
+            spinner: &spinner,
+            log_file: cli.log_file.as_deref(),
+        },
     })?;
 
     if cli.trace.is_some() {

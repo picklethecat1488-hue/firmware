@@ -2,15 +2,20 @@
 
 pub mod dump;
 pub mod events;
+pub mod session;
 pub mod stream;
 pub mod tracing;
 pub mod transports;
-pub mod wire;
 
 pub use dump::dump_logs;
 pub use events::{
     decode_defmt_println_to_cli_events, detect_shell_completion_event, extract_defmt_level,
     BootStatusPoller, CliChunkParser, HostCliEvent, ShellIdlePoller, TargetBootStatusReport,
+};
+pub use session::{
+    run_wire_session, DemuxedWireItem, HostWireSession, StreamSelection, TransportSelection,
+    WireAttachBehavior, WireEndpointConfig, WireOutputConfig, WireSessionOptions,
+    WireTargetMetadata,
 };
 pub use stream::{cancel_echo, stream_logs};
 pub use tool_common::autodetect_project_info;
@@ -23,10 +28,6 @@ pub use transports::{
     run_boot_status, BleTransportConfig, BleWireTransport, BytePipeWireTransport,
     ParsedXerWireBlock, RttChannel, SwdWireChannelPair, TargetAccess, UartTransportConfig,
     UartWireTransport, WireHostTransport, DEFAULT_BLE_ATT_MTU, DEFAULT_WIRE_UART_BAUD,
-};
-pub use wire::{
-    run_wire_session, DemuxedWireItem, HostWireSession, StreamSelection, TransportSelection,
-    WireSessionOptions,
 };
 
 /// Trait abstracting a defmt log source.

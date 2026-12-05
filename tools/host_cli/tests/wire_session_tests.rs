@@ -1,18 +1,18 @@
-//! End-to-end behavioral integration tests for `host_cli::wire::HostWireSession`,
-//! `SwdWireChannelPair` (`_XER_WIRE` wrapping `_SEGGER_RTT`), `BytePipeWireTransport` (UART/BLE),
-//! and metadata-driven stream & transport validation.
+//! End-to-end behavioral integration tests for `host_cli::session::HostWireSession`,
+//! modular `WireSessionOptions`, `SwdWireChannelPair` (`_XER_WIRE` wrapping `_SEGGER_RTT`),
+//! `BytePipeWireTransport` (UART/BLE), and metadata-driven stream & transport validation.
 
-use ::wire::{encode_rtt_status_flags, TargetBootState};
 use ::wire::{
-    encode_wire_frame_cobs, WireByteLink, WireControlOp, WireEndpoint, DEFAULT_INITIAL_WIRE_MTU,
-    WIRE_FLAG_MORE, WIRE_STREAM_ID_CLI, WIRE_STREAM_ID_DEFMT, XER_WIRE_HEADER_VERSION,
-    XER_WIRE_MAGIC,
+    encode_rtt_status_flags, encode_wire_frame_cobs, TargetBootState, WireByteLink, WireControlOp,
+    WireEndpoint, DEFAULT_INITIAL_WIRE_MTU, WIRE_FLAG_MORE, WIRE_STREAM_ID_CLI,
+    WIRE_STREAM_ID_DEFMT, XER_WIRE_HEADER_VERSION, XER_WIRE_MAGIC,
 };
 use host_cli::{
-    inspect_swd_boot_status, parse_xer_wire_block, BleTransportConfig, BleWireTransport,
-    BytePipeWireTransport, DemuxedWireItem, HostCliEvent, HostWireSession, StreamSelection,
-    SwdWireChannelPair, TargetAccess, TransportSelection, UartTransportConfig, UartWireTransport,
-    WireHostTransport,
+    inspect_swd_boot_status, parse_xer_wire_block, run_wire_session, BleTransportConfig,
+    BleWireTransport, BytePipeWireTransport, DemuxedWireItem, HostCliEvent, HostWireSession,
+    StreamSelection, SwdWireChannelPair, TargetAccess, TransportSelection, UartTransportConfig,
+    UartWireTransport, WireAttachBehavior, WireEndpointConfig, WireHostTransport, WireOutputConfig,
+    WireSessionOptions, WireTargetMetadata, DEFAULT_WIRE_UART_BAUD,
 };
 use platform::types::{WireStreamDirection, WireStreamEncoding, WireTransportKind};
 use std::collections::VecDeque;
@@ -654,4 +654,42 @@ fn test_transport_selection_and_uart_ble_scaffolds_enforce_stream_metadata() {
     assert!(ble_session.has_defmt());
     assert!(!ble_session.has_cli_up());
     assert!(!ble_session.has_cli_down());
+
+    // Verify modular `WireSessionOptions` sub-structs drive `run_wire_session` transport validation cleanly.
+    let spinner = indicatif::ProgressBar::hidden();
+    let dummy_elf = std::path::Path::new("nonexistent_carrier_board.elf");
+    let opts = WireSessionOptions {
+        target: WireTargetMetadata {
+            chip: "MCXN947",
+            project_info: Some(&multi_transport_info),
+            table: None,
+            elf_path: dummy_elf,
+        },
+        endpoint: WireEndpointConfig {
+            transport: TransportSelection::Auto,
+            streams: StreamSelection::Defmt,
+            gdb_bridge: None,
+            speed: 1_000,
+            serial_port: None,
+            baud: DEFAULT_WIRE_UART_BAUD,
+            ble_device: Some("XERXES-CB2"),
+            requested_mtu: Some(380),
+        },
+        behavior: WireAttachBehavior::default(),
+        output: WireOutputConfig {
+            json_events: true,
+            show_raw_cli: false,
+            trace: false,
+            spinner: &spinner,
+            log_file: None,
+        },
+    };
+    assert_eq!(
+        opts.endpoint
+            .resolve_transport(opts.target.project_info)
+            .unwrap(),
+        WireTransportKind::Ble
+    );
+    let session_err = run_wire_session(opts).unwrap_err().to_string();
+    assert!(session_err.contains("BLE wire transport scaffold validated"));
 }

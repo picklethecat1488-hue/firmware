@@ -107,7 +107,7 @@ To provide deterministic, zero-allocation structured telemetry on embedded targe
 
 ## 4. Multi-Transport Wire Protocol (`_XER_WIRE` Wrapping `_SEGGER_RTT`, UART & BLE)
 
-The firmware and `tools/host_cli` communicate over a unified `0x00`-delimited **COBS + `CRC-16-CCITT`** packet-multiplexed wire protocol (`platform::wire`), driven by stream descriptors (`[[boards.<board>.streams]]` in `board/board.toml`) emitted into `.program_metadata_elf` (**0 B** target Flash). Over SWD (`probe-rs` or `host_debug`'s `:50000` memory bridge), `_XER_WIRE` (`platform/src/wire/mod.rs`) wraps `_SEGGER_RTT` Channel 0 Up (`36,864` B) and Down (`512` B) in target SRAM (`platform/src/system/rtt.rs`), while pure byte pipes (`BytePipeWireTransport` for serial UART and BLE GATT NUS) carry the exact same COBS+CRC16 packets and in-band `WireControlOp` control frames (`StatusSnapshot`, `QueryStatus`, `NegotiateMtu`, `MtuAck`, `Ping`, `PingAck`):
+The firmware and `tools/host_cli` communicate over a unified `0x00`-delimited **COBS + `CRC-16-CCITT`** packet-multiplexed wire protocol (`::wire` workspace crate in `platform/src/wire/`), driven by stream descriptors (`[[boards.<board>.streams]]` in `board/board.toml`) emitted into `.program_metadata_elf` (**0 B** target Flash, exact compile-time `[u8; ELF_METADATA_LEN]` sizing). By default, `::wire` binds a zero-SRAM `DummyWireEndpoint` (`DUMMY_WIRE_ENDPOINT`); when `"swd"` is selected in `board.toml` `streams` and `wire/swd-rtt` is enabled, `generated_board.rs.jinja` emits `::wire::declare_swd_rtt_transport!` + `init_wire_runtime()` (`platform/src/wire/rtt.rs`) so `_XER_WIRE` wraps `_SEGGER_RTT` Channel 0 Up (`36,864` B) and Down (`512` B) in target SRAM, while pure byte pipes (`BytePipeWireTransport` for serial UART and BLE GATT NUS) carry the exact same COBS+CRC16 packets and in-band `WireControlOp` control frames (`StatusSnapshot`, `QueryStatus`, `NegotiateMtu`, `MtuAck`, `Ping`, `PingAck`):
 
 * **Backward-Compatible External SEGGER RTT Fallback (`--no-default-features`)**: When `deferred-strings` is disabled for new-MCU bringup, `_SEGGER_RTT` Channel 0 (`"Terminal"`) remains directly usable by standalone SEGGER RTT clients: printable UTF-8 CLI lines are emitted inside COBS frames on Channel 0 Up, and raw unframed ASCII commands typed on Channel 0 Down bypass COBS framing into `CLI_RX_QUEUE`, while `0x00`-prefixed `host_cli` frames continue to decode as CRC-verified multiplexed packets on the same ring!
 * **Dynamic Runtime MTU Negotiation (`WireControlOp::NegotiateMtu` -> `MtuAck`)**: Stream payloads default to `DEFAULT_INITIAL_WIRE_MTU = 244` B (matching BLE Data Length Extension) and can be dynamically renegotiated at runtime (`16..=512` B via `--mtu <BYTES>`, and up to `4096` B for future OTA/bulk streams), transparently fragmenting larger frames via `WIRE_FLAG_MORE`.
@@ -119,11 +119,11 @@ The firmware and `tools/host_cli` communicate over a unified `0x00`-delimited **
 | **1** | **Pre-Reset Wipe & `.data` Descriptor Verification** | `_XER_WIRE` (`32 B`) + `_SEGGER_RTT` (`96 B`) + ELF `.data` | Host (`--reset`) <-> `cortex_m_rt::Reset` | Prevents latching stale pre-reset SRAM ring-buffer pointers when switching binaries or resetting |
 | **2** | **Control-Flag Sideband & In-Band `StatusSnapshot`** | `_SEGGER_RTT.down_channels[0].flags` + `WIRE_FLAG_CONTROL` | Target MCU -> Host (`host_cli`) | Encodes SEGGER mode (`[1:0]`), `RTT_SHELL_IDLE_FLAG` (`[8]`), `TargetBootState` (`[10:9]`), and 16-bit idle `epoch` (`[31:16]`) on SWD and in-band `StatusSnapshot` frames across UART/BLE |
 | **3** | **Universal Boot-Readiness (`TargetBootState`)** | `flags[10:9]` / `StatusSnapshot` (`Reset` / `Booting` / `Ready` / `Faulted`) | All target binaries -> `BootStatusPoller` / `boot-status` CLI | Signals boot completion (or panic fault) uniformly across every firmware binary (`cat_detector_app`, `cat_detector_shell`, `carrier_board_shell`) |
-| **4** | **Interactive Shell Idle & Prompt Epoch** | `flags[8]` + `flags[31:16]` + Up/Down pipes & reassembly empty | `run_rtt_shell_loop!` -> `ShellIdlePoller` | Emits `HostCliEvent::ShellIdle { epoch }` strictly once per prompt cycle after all TX/RX ring buffers and `WIRE_FLAG_MORE` fragments drain |
+| **4** | **Interactive Shell Idle & Prompt Epoch** | `flags[8]` + `flags[31:16]` + Up/Down pipes & reassembly empty | `::wire::run_shell_loop!` -> `ShellIdlePoller` | Emits `HostCliEvent::ShellIdle { epoch }` strictly once per prompt cycle after all TX/RX ring buffers and `WIRE_FLAG_MORE` fragments drain |
 | **5** | **Atomic COBS Frame Enqueue, Echo Cancellation & `CommandCompleted`** | `_SEGGER_RTT` Channel 0 Up/Down (`"Terminal"`) | Bidirectional (`host_cli` <-> `ShellController`) | Whole-frame atomic SPSC enqueue (`try_write_frame_atomic`), dual-core `SIO.SPINLOCK30`/`31` + `SeqCst` barriers, host echo cancellation, and post-`await` command completion |
 | **6** | **SWD Bridge Multiplexing & GDB Step-Priority Yielding** | TCP `:50000` (`m`/`M`/`X` RSP) + `gdb_priority_until_ms` | `host_debug` (`:3333`/`:3334` <-> `:50000`) | Shares one USB SWD session between dual-core GDB and `host_cli` while yielding `:50000` polls during active GDB single-stepping |
 
-### `_SEGGER_RTT.down_channels[0].flags` Bitfield Layout (`platform/src/system/rtt.rs`)
+### `_SEGGER_RTT.down_channels[0].flags` Bitfield Layout (`platform/src/wire/status.rs`)
 
 Bits `0..=1` are reserved by the SEGGER RTT specification for the ring-buffer blocking mode (`MODE_NON_BLOCKING_TRIM = 1`). Upper bits (`2..=31`) are ignored by standard SEGGER RTT readers and carry atomic single-writer (MCU `Release`) / single-reader (host SWD) lifecycle state:
 
@@ -136,17 +136,17 @@ Bits `0..=1` are reserved by the SEGGER RTT specification for the ring-buffer bl
 ```
 
 * **`bits [1:0]` (`RTT_CHANNEL_MODE_MASK = 0x3`)**: SEGGER RTT channel mode (`1 = MODE_NON_BLOCKING_TRIM`). Preserved across all flag updates.
-* **`bit [8]` (`RTT_SHELL_IDLE_FLAG = 1 << 8`)**: `1` when `run_rtt_shell_loop!` has drained `down_channels[0]` and is parked on `RTT_SIGNAL.wait().await`; cleared to `0` immediately upon waking to process bytes or run an async command.
+* **`bit [8]` (`RTT_SHELL_IDLE_FLAG = 1 << 8`)**: `1` when `::wire::run_shell_loop!` has drained `down_channels[0]` and is parked on `CLI_SIGNAL.wait().await`; cleared to `0` immediately upon waking to process bytes or run an async command.
 * **`bits [10:9]` (`RTT_BOOT_STATE_MASK = 0x3 << 9`, `TargetBootState`)**:
   * `0` (`Reset`): Initial zeroed / pre-init state prior to task entry.
   * `1` (`Booting`): Bootstrap task entered; `Board::init` and peripheral/controller setup in progress.
-  * `2` (`Ready`): All board peripherals and Core 0 / Core 1 tasks initialized (`bootstrap_task` complete or shell loop entered).
+  * `2` (`Ready`): All board peripherals and Core 0 / Core 1 tasks initialized (`::wire::run_control_loop()` or `::wire::run_shell_loop!` entered).
   * `3` (`Faulted`): Asserted immediately on panic entry inside `platform::panic_handler::handle_panic_with_sizes` (also clears `RTT_SHELL_IDLE_FLAG`).
 * **`bits [31:16]` (`RTT_SHELL_EPOCH_SHIFT = 16`)**: Unsigned 16-bit wrapping counter incremented (`wrapping_add(1)`) on every `!was_idle -> idle` transition so the host distinguishes consecutive prompts even when no console text was printed.
 
 ### Detailed Handshake Walkthroughs
 
-#### 1. Pre-Reset Control-Block Wipe & ELF `.data` Verification (`tools/host_cli/src/rtt.rs`)
+#### 1. Pre-Reset Control-Block Wipe & ELF `.data` Verification (`tools/host_cli/src/transports/swd.rs`)
 On warm resets or cross-binary reflashes (e.g., switching from `cat_detector_app` to `cat_detector_shell`), SRAM retains the previous image's `"SEGGER RTT"` header during the ~5–30 ms window while RP2040 `boot2` and `cortex_m_rt::Reset` copy `.data` from XIP Flash into SRAM. To eliminate stale-pointer races:
 1. When `--reset` is requested, `host_cli` halts Core 0, writes `RTT_RESET_WIPE_BYTES` (`96` zero bytes) over `_SEGGER_RTT` in SRAM (`core.flush()`), and then issues `core.reset()` + `core.run()`.
 2. `parse_rtt_channels` rejects `_SEGGER_RTT` (retrying every `100 ms`) until:
@@ -155,7 +155,7 @@ On warm resets or cross-binary reflashes (e.g., switching from `cat_detector_app
    - When `_SEGGER_RTT` resides in an initialized ELF `.data` section (`read_elf_addr`), the live SRAM channel `(name_ptr, buffer_ptr, size)` words match the compiled ELF's `.data` descriptors byte-for-byte.
 
 #### 2. Universal Firmware Boot-Readiness Handshake (`TargetBootState` & `boot-status`)
-Every firmware binary calls `platform::rtt::set_rtt_boot_state(TargetBootState::Booting)` at task start and `set_rtt_boot_state(TargetBootState::Ready)` once initialization finishes:
+Every firmware binary calls `init_wire_runtime()` + `::wire::set_boot_state(TargetBootState::Booting)` at task start and enters either `::wire::run_control_loop().await` (noreturn control loop for headless apps) or `::wire::run_shell_loop!` (interactive CLI shells), which transition `TargetBootState` to `Ready` and service in-band `WireControlOp` control frames:
 * **Streaming (`host_cli --json-events`)**: `BootStatusPoller` inspects the same `down_channels[0].flags` word read on each poll tick (zero extra SWD transactions) and emits `{"event": "boot_status", "state": "ready", "boot_ready": true, ...}` whenever `TargetBootState` changes. `DaemonRunner.start_rtt_streaming` unblocks `boot_ready_event` directly from `boot_status` / `shell_idle` without inspecting binary names.
 * **On-Demand CLI / HTTP (`boot-status`)**: `cargo host-cli boot-status --elf target/active_target.elf --json` and `python tools/host.py boot-status --json` (`GET /api/boot_status`) read `_SEGGER_RTT.down_channels[0].flags` non-intrusively (via `--gdb-bridge` when `host_debug` is active, or direct SWD `probe-rs` without resetting).
 

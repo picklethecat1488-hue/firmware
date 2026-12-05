@@ -1,9 +1,19 @@
 //! Stream-driven `HostWireSession` multiplexer/demultiplexer and multi-transport session runner.
 
+mod crash_decode;
+/// Modular configuration structs for `run_wire_session`.
+pub mod options;
+
+pub use options::{
+    StreamSelection, TransportSelection, WireAttachBehavior, WireEndpointConfig, WireOutputConfig,
+    WireSessionOptions, WireTargetMetadata,
+};
+
 use crate::events::{
     decode_defmt_println_to_cli_events, detect_shell_completion_event, extract_defmt_level,
     BootStatusPoller, CliChunkParser, HostCliEvent, ShellIdlePoller,
 };
+use crate::session::crash_decode::handle_intercepted_crash_dump;
 use crate::stream::cancel_echo;
 use crate::tracing::{format_target_namespace, handle_tracing_line, LiveTraceStreamProcessor};
 use crate::transports::swd::{GdbTargetWrapper, ProbeRsCoreAccess};
@@ -12,19 +22,17 @@ use crate::transports::{
     SwdWireChannelPair, TargetAccess, UartTransportConfig, UartWireTransport, WireHostTransport,
     RTT_RESET_WIPE_BYTES, XER_WIRE_RESET_WIPE_BYTES,
 };
-use ::wire::encode_rtt_status_flags;
 use ::wire::{
-    encode_control_frame_cobs, encode_wire_frame_cobs, DecoderStep, WireControlOp,
-    WireFrameDecoder, DEFAULT_INITIAL_WIRE_MTU, MIN_WIRE_MTU, WIRE_FLAG_MORE, WIRE_STREAM_ID_CLI,
-    WIRE_STREAM_ID_DEFMT, XER_WIRE_SYMBOL_NAME,
+    encode_control_frame_cobs, encode_rtt_status_flags, encode_wire_frame_cobs, DecoderStep,
+    WireControlOp, WireFrameDecoder, DEFAULT_INITIAL_WIRE_MTU, MIN_WIRE_MTU, WIRE_FLAG_MORE,
+    WIRE_STREAM_ID_CLI, WIRE_STREAM_ID_DEFMT, XER_WIRE_SYMBOL_NAME,
 };
 use defmt_decoder::Table;
 use platform::types::{WireStreamDirection, WireTransportKind};
 use probe_rs::probe::list::Lister;
 use probe_rs::MemoryInterface as _;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Write as _};
-use std::path::Path;
 use std::time::Duration;
 use tool_common::{GdbClient, ProjectInfo};
 
@@ -34,81 +42,9 @@ pub const MAX_HOST_RAW_FRAME_LEN: usize = 4112;
 /// Maximum COBS-encoded frame buffer capacity in the host decoder (`4132` bytes).
 pub const MAX_HOST_COBS_FRAME_LEN: usize = 4132;
 
-/// User-selected stream filter (`--streams`).
-#[derive(clap::ValueEnum, Copy, Clone, Debug, PartialEq, Eq)]
-pub enum StreamSelection {
-    /// Stream all metadata-declared streams (`defmt` + `cli`).
-    All,
-    /// Stream only `defmt` structured logs.
-    Defmt,
-    /// Stream only interactive `cli` console I/O.
-    Cli,
-}
-
-impl StreamSelection {
-    /// Return `true` when `defmt` log decoding is enabled.
-    pub const fn includes_defmt(self) -> bool {
-        matches!(self, Self::All | Self::Defmt)
-    }
-
-    /// Return `true` when `cli` console I/O is enabled.
-    pub const fn includes_cli(self) -> bool {
-        matches!(self, Self::All | Self::Cli)
-    }
-}
-
-/// User-selected wire transport (`--transport`).
-#[derive(clap::ValueEnum, Copy, Clone, Debug, PartialEq, Eq)]
-pub enum TransportSelection {
-    /// Automatically select `swd` when `--gdb-bridge` or SWD stream metadata is present.
-    Auto,
-    /// SWD memory-mapped wire protocol (`_XER_WIRE` wrapping `_SEGGER_RTT`).
-    Swd,
-    /// High-speed serial UART COBS+CRC16 wire protocol.
-    Uart,
-    /// Bluetooth Low Energy GATT COBS+CRC16 wire protocol.
-    Ble,
-}
-
-impl TransportSelection {
-    /// Resolve [`TransportSelection`] against optional `ProjectInfo` stream metadata and CLI flags.
-    pub fn resolve(
-        self,
-        project_info: Option<&ProjectInfo>,
-        has_gdb_bridge: bool,
-        has_serial_port: bool,
-        has_ble_device: bool,
-    ) -> Result<WireTransportKind, String> {
-        let chosen = match self {
-            Self::Swd => WireTransportKind::Swd,
-            Self::Uart => WireTransportKind::Uart,
-            Self::Ble => WireTransportKind::Ble,
-            Self::Auto => {
-                if has_gdb_bridge {
-                    WireTransportKind::Swd
-                } else if has_serial_port {
-                    WireTransportKind::Uart
-                } else if has_ble_device {
-                    WireTransportKind::Ble
-                } else {
-                    WireTransportKind::Swd
-                }
-            }
-        };
-        if let Some(info) = project_info {
-            if !info.streams.is_empty() && !info.supports_transport(chosen) {
-                return Err(format!(
-                    "Target ELF '{}' (board '{}', chip '{}') does not declare transport '{}' in any .program_metadata_elf stream",
-                    info.bin_name.as_deref().unwrap_or("<unknown>"),
-                    info.board_type,
-                    info.chip,
-                    chosen.as_str()
-                ));
-            }
-        }
-        Ok(chosen)
-    }
-}
+/// Maximum up-pipe read chunks processed per outer poll tick (`32` KiB) so continuous `PERF`
+/// trace saturation still yields promptly to `stdin` EOF and `SIGTERM` probe shutdown.
+const MAX_UP_READ_CHUNKS_PER_TICK: usize = 16;
 
 /// Output chunk produced by [`HostWireSession::ingest_up_bytes`].
 #[derive(Clone, Debug, PartialEq)]
@@ -360,80 +296,34 @@ impl HostWireSession {
     }
 }
 
-/// Options governing [`run_wire_session`].
-pub struct WireSessionOptions<'a> {
-    /// Target chip identifier (e.g. `"rp2040"`, `"MCXN947"`).
-    pub chip: &'a str,
-    /// Optional decoded `.program_metadata_elf` descriptor (`ProjectInfo::streams`).
-    pub project_info: Option<&'a ProjectInfo>,
-    /// Parsed `defmt` table from `.elf`.
-    pub table: Option<&'a Table>,
-    /// Path to target `.elf` binary.
-    pub elf_path: &'a Path,
-    /// Drain currently buffered logs and exit immediately.
-    pub dump: bool,
-    /// Raw bidirectional console passthrough mode (`--raw`).
-    pub raw: bool,
-    /// Dump `_XER_WIRE` and `_SEGGER_RTT` control blocks from SRAM and exit (`--dump-wire`).
-    pub dump_wire: bool,
-    /// Reset target CPU on initial attach (`--reset`).
-    pub reset: bool,
-    /// Optional `host_debug` `:50000` RSP memory bridge endpoint (`--gdb-bridge`).
-    pub gdb_bridge: Option<&'a str>,
-    /// Emit structured single-line NDJSON events on stdout (`--json-events`).
-    pub json_events: bool,
-    /// Show hex/ASCII dump of initial cached CLI bytes (`--show-raw-cli`).
-    pub show_raw_cli: bool,
-    /// Terminal progress spinner.
-    pub spinner: &'a indicatif::ProgressBar,
-    /// Stream filter (`all`, `defmt`, `cli`).
-    pub streams: StreamSelection,
-    /// Selected wire transport (`auto`, `swd`, `uart`, `ble`).
-    pub transport: TransportSelection,
-    /// Optional serial port path for `--transport uart`.
-    pub serial_port: Option<&'a str>,
-    /// Baud rate for `--transport uart`.
-    pub baud: u32,
-    /// Optional BLE peripheral filter for `--transport ble`.
-    pub ble_device: Option<&'a str>,
-    /// Optional runtime MTU to negotiate upon attach (`--mtu`).
-    pub requested_mtu: Option<u16>,
-    /// Enable Chrome/Perfetto trace span logging.
-    pub trace: bool,
-    /// Optional session duration in seconds (`--duration`).
-    pub duration: Option<u64>,
-    /// SWD probe clock frequency in kHz.
-    pub speed: u32,
-    /// Optional log file path receiving decoded output instead of terminal stdout.
-    pub log_file: Option<&'a Path>,
-}
-
 /// Run an interactive or JSON-event wire protocol session against the target device.
 pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
-    let resolved_transport = opts.transport.resolve(
-        opts.project_info,
-        opts.gdb_bridge.is_some(),
-        opts.serial_port.is_some(),
-        opts.ble_device.is_some(),
-    )?;
+    let target_meta = opts.target;
+    let endpoint_cfg = opts.endpoint;
+    let behavior = opts.behavior;
+    let output_cfg = opts.output;
+
+    let resolved_transport = endpoint_cfg.resolve_transport(target_meta.project_info)?;
 
     match resolved_transport {
         WireTransportKind::Uart => {
             let _ = UartWireTransport::open(
-                opts.project_info,
+                target_meta.project_info,
                 UartTransportConfig {
-                    port: opts.serial_port.map(str::to_string),
-                    baud: opts.baud,
+                    port: endpoint_cfg.serial_port.map(str::to_string),
+                    baud: endpoint_cfg.baud,
                 },
             )?;
             return Ok(());
         }
         WireTransportKind::Ble => {
             let _ = BleWireTransport::open(
-                opts.project_info,
+                target_meta.project_info,
                 BleTransportConfig {
-                    device_id: opts.ble_device.map(str::to_string),
-                    initial_mtu: opts.requested_mtu.unwrap_or(DEFAULT_INITIAL_WIRE_MTU),
+                    device_id: endpoint_cfg.ble_device.map(str::to_string),
+                    initial_mtu: endpoint_cfg
+                        .requested_mtu
+                        .unwrap_or(DEFAULT_INITIAL_WIRE_MTU),
                 },
             )?;
             return Ok(());
@@ -452,7 +342,7 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
 
     let start_time = std::time::Instant::now();
     let mut log_file_writer: Option<io::BufWriter<std::fs::File>> =
-        if let Some(path) = opts.log_file {
+        if let Some(path) = output_cfg.log_file {
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent)?;
@@ -467,21 +357,23 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
             None
         };
 
-    let xer_wire_addr = tool_common::find_symbol_address(opts.elf_path, XER_WIRE_SYMBOL_NAME)
-        .ok()
-        .flatten();
-    let rtt_symbol_addr = match tool_common::find_symbol_address(opts.elf_path, "_SEGGER_RTT") {
-        Ok(Some(addr)) => {
-            opts.spinner.set_message(format!(
-                "Found SWD wire/RTT control block at 0x{:08X}",
-                xer_wire_addr.unwrap_or(addr)
-            ));
-            addr
-        }
-        _ => return Err("Could not locate symbol address of _SEGGER_RTT in ELF".into()),
-    };
+    let xer_wire_addr =
+        tool_common::find_symbol_address(target_meta.elf_path, XER_WIRE_SYMBOL_NAME)
+            .ok()
+            .flatten();
+    let rtt_symbol_addr =
+        match tool_common::find_symbol_address(target_meta.elf_path, "_SEGGER_RTT") {
+            Ok(Some(addr)) => {
+                output_cfg.spinner.set_message(format!(
+                    "Found SWD wire/RTT control block at 0x{:08X}",
+                    xer_wire_addr.unwrap_or(addr)
+                ));
+                addr
+            }
+            _ => return Err("Could not locate symbol address of _SEGGER_RTT in ELF".into()),
+        };
 
-    let elf_data = std::fs::read(opts.elf_path)?;
+    let elf_data = std::fs::read(target_meta.elf_path)?;
     let object_file = object::File::parse(&*elf_data).ok();
     let addr2line_ctx = object_file
         .as_ref()
@@ -489,8 +381,8 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
 
     let (stdin_tx, stdin_rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let stdin_eof = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stream_cli = opts.streams.includes_cli();
-    if stream_cli && !opts.dump {
+    let stream_cli = endpoint_cfg.streams.includes_cli();
+    if stream_cli && !behavior.dump {
         use std::io::Read;
         let eof_flag = std::sync::Arc::clone(&stdin_eof);
         std::thread::spawn(move || {
@@ -513,8 +405,11 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
     }
 
     let mut is_reconnecting = false;
-    let mut wire_session =
-        HostWireSession::from_metadata(opts.project_info, WireTransportKind::Swd, opts.streams);
+    let mut wire_session = HostWireSession::from_metadata(
+        target_meta.project_info,
+        WireTransportKind::Swd,
+        endpoint_cfg.streams,
+    );
     let mut live_trace_processor = LiveTraceStreamProcessor::new();
     let mut pending_down_frames = VecDeque::<Vec<u8>>::new();
 
@@ -526,12 +421,15 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
         let mut gdb_client_store = None;
         let mut probe_rs_session_store = None;
 
-        opts.spinner.reset();
-        opts.spinner.enable_steady_tick(Duration::from_millis(80));
+        output_cfg.spinner.reset();
+        output_cfg
+            .spinner
+            .enable_steady_tick(Duration::from_millis(80));
 
-        let connection_res = if let Some(host) = opts.gdb_bridge {
+        let connection_res = if let Some(host) = endpoint_cfg.gdb_bridge {
             let addr = tool_common::normalize_rtt_bridge_addr(host);
-            opts.spinner
+            output_cfg
+                .spinner
                 .set_message(format!("Connecting to GDB bridge session at {}...", addr));
             match GdbClient::connect(&addr) {
                 Ok(client) => {
@@ -541,9 +439,9 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
                 Err(e) => Err(e),
             }
         } else {
-            opts.spinner.set_message(format!(
+            output_cfg.spinner.set_message(format!(
                 "Connecting to SWD probe for chip '{}'...",
-                opts.chip
+                target_meta.chip
             ));
             let lister = Lister::new();
             let probes = lister.list_all();
@@ -553,13 +451,13 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
                 .and_then(|info| info.open().map_err(|e| format!("{:?}", e)))
             {
                 Ok(mut probe) => {
-                    let _ = probe.set_speed(opts.speed);
-                    match probe.attach(opts.chip, probe_rs::Permissions::default()) {
+                    let _ = probe.set_speed(endpoint_cfg.speed);
+                    match probe.attach(target_meta.chip, probe_rs::Permissions::default()) {
                         Ok(mut session) => {
                             let core_setup = (|| -> Result<(), String> {
                                 let mut core = session.core(0).map_err(|e| format!("{:?}", e))?;
-                                if opts.reset && !is_reconnecting {
-                                    opts.spinner.set_message("Resetting target CPU...");
+                                if behavior.reset && !is_reconnecting {
+                                    output_cfg.spinner.set_message("Resetting target CPU...");
                                     let _ = core.halt(Duration::from_millis(50));
                                     if let Some(w_addr) = xer_wire_addr {
                                         let _ =
@@ -606,10 +504,11 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
         };
 
         if let Err(err) = connection_res {
-            if opts.dump || opts.dump_wire {
+            if behavior.dump || behavior.dump_wire {
                 return Err(format!("Connection failed: {}", err).into());
             }
-            opts.spinner
+            output_cfg
+                .spinner
                 .set_message(format!("Connection failed: {}. Retrying in 350ms...", err));
             std::thread::sleep(Duration::from_millis(350));
             continue;
@@ -622,7 +521,7 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
             let core = match session.core(0) {
                 Ok(c) => c,
                 Err(e) => {
-                    opts.spinner.set_message(format!(
+                    output_cfg.spinner.set_message(format!(
                         "Failed to access Core 0: {:?}. Retrying in 1s...",
                         e
                     ));
@@ -646,8 +545,8 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
         }
         let mut boxed_access = BoxedTargetAccess(target_box);
 
-        if opts.dump_wire {
-            opts.spinner.finish_and_clear();
+        if behavior.dump_wire {
+            output_cfg.spinner.finish_and_clear();
             dump_xer_wire_memory(&mut boxed_access, xer_wire_addr, rtt_symbol_addr)?;
             return Ok(());
         }
@@ -655,25 +554,26 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
         let Some(wire_sym_addr) = xer_wire_addr else {
             return Err(format!(
                 "ELF '{}' does not contain symbol '{}'",
-                opts.elf_path.display(),
+                target_meta.elf_path.display(),
                 XER_WIRE_SYMBOL_NAME
             )
             .into());
         };
 
-        opts.spinner
+        output_cfg
+            .spinner
             .set_message("Verifying _XER_WIRE control block...");
         let parsed_block =
             match parse_xer_wire_block(&mut boxed_access, wire_sym_addr, object_file.as_ref()) {
                 Ok(block) => block,
                 Err(e) => {
                     if stream_cli
-                        && !opts.dump
+                        && !behavior.dump
                         && stdin_eof.load(std::sync::atomic::Ordering::SeqCst)
                     {
                         break;
                     }
-                    opts.spinner.set_message(format!(
+                    output_cfg.spinner.set_message(format!(
                         "Waiting for _XER_WIRE init ({}). Retrying in 100ms...",
                         e
                     ));
@@ -684,10 +584,10 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
 
         let mut transport = SwdWireChannelPair::new(boxed_access, parsed_block);
         if let Err(e) = transport.enable_blocking_up_mode() {
-            if opts.dump {
+            if behavior.dump {
                 return Err(format!("Failed to set SWD wire blocking mode: {}", e).into());
             }
-            opts.spinner.set_message(format!(
+            output_cfg.spinner.set_message(format!(
                 "Failed to set SWD wire flags: {}. Retrying in 250ms...",
                 e
             ));
@@ -695,7 +595,7 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
             continue;
         }
 
-        if let Some(req_mtu) = opts.requested_mtu {
+        if let Some(req_mtu) = endpoint_cfg.requested_mtu {
             if let Ok(mtu_pkt) = wire_session.encode_control_request(&WireControlOp::NegotiateMtu {
                 max_payload_len: req_mtu,
             }) {
@@ -703,26 +603,28 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
             }
         }
 
-        opts.spinner.finish_and_clear();
+        output_cfg.spinner.finish_and_clear();
 
         // Parse defmt DWARF locations BEFORE emitting `SessionStarted`.
-        let mut defmt_decoder = opts.table.map(|t| t.new_stream_decoder());
-        let locations = opts.table.and_then(|t| t.get_locations(&elf_data).ok());
+        let mut defmt_decoder = target_meta.table.map(|t| t.new_stream_decoder());
+        let locations = target_meta
+            .table
+            .and_then(|t| t.get_locations(&elf_data).ok());
 
         let emit_json = |ev: &HostCliEvent| {
             println!("{}", ev.to_json_line());
             let _ = io::stdout().flush();
         };
 
-        if opts.json_events && !opts.dump {
+        if output_cfg.json_events && !behavior.dump {
             emit_json(&HostCliEvent::SessionStarted {
-                chip: opts.chip.to_string(),
+                chip: target_meta.chip.to_string(),
                 transport: WireTransportKind::Swd.as_str().to_string(),
                 defmt: wire_session.has_defmt(),
                 cli_up: wire_session.has_cli_up(),
                 cli_down: wire_session.has_cli_down(),
             });
-        } else if !opts.dump && log_file_writer.is_none() {
+        } else if !behavior.dump && log_file_writer.is_none() {
             println!(
                 "Wire session connected over '{}' (MTU {} B). Active streams:",
                 WireTransportKind::Swd.as_str(),
@@ -749,7 +651,7 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
         let mut run_error: Option<String> = None;
         let mut shown_raw_cli_once = false;
 
-        if opts.dump {
+        if behavior.dump {
             println!("Draining buffered wire streams:\n");
             loop {
                 let n = transport.poll_up(&mut raw_buf)?;
@@ -777,12 +679,19 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
             let mut did_work = false;
             let mut pending_completions = Vec::<HostCliEvent>::new();
 
-            // 1. Drain multiplexed wire up-pipe completely before evaluating `ShellIdle`!
-            loop {
+            // 1. Drain multiplexed wire up-pipe (bounded per tick so high-rate PERF streams
+            //    never starve stdin EOF / SIGTERM clean USB probe release).
+            for _ in 0..MAX_UP_READ_CHUNKS_PER_TICK {
+                if shutdown_requested.load(std::sync::atomic::Ordering::SeqCst)
+                    || (stream_cli && stdin_eof.load(std::sync::atomic::Ordering::SeqCst))
+                {
+                    running = false;
+                    break;
+                }
                 match transport.poll_up(&mut raw_buf) {
                     Ok(n) if n > 0 => {
                         did_work = true;
-                        if opts.raw {
+                        if behavior.raw {
                             let _ = io::stdout().write_all(&raw_buf[..n]);
                             let _ = io::stdout().flush();
                             continue;
@@ -791,7 +700,7 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
                         for item in wire_session.ingest_up_bytes(&raw_buf[..n]) {
                             match item {
                                 DemuxedWireItem::ControlBootEvent(boot_ev) => {
-                                    if opts.json_events {
+                                    if output_cfg.json_events {
                                         emit_json(&boot_ev);
                                     }
                                 }
@@ -800,23 +709,24 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
                                 DemuxedWireItem::DefmtBytes(defmt_bytes) => {
                                     if let Some(ref mut dec) = defmt_decoder {
                                         dec.received(&defmt_bytes);
-                                        process_decoded_defmt_frames(
-                                            dec.as_mut(),
-                                            &locations,
-                                            &addr2line_ctx,
-                                            opts.table,
-                                            opts.json_events,
-                                            opts.trace,
-                                            &mut log_file_writer,
-                                            &mut live_trace_processor,
-                                            &mut pending_completions,
-                                            &mut stdout_at_bol,
-                                            &emit_json,
-                                        );
+                                        let mut render_ctx = DefmtRenderContext {
+                                            locations: &locations,
+                                            addr2line_ctx: &addr2line_ctx,
+                                            table: target_meta.table,
+                                            output: &output_cfg,
+                                            log_file_writer: &mut log_file_writer,
+                                            live_trace_processor: &mut live_trace_processor,
+                                            pending_completions: &mut pending_completions,
+                                            stdout_at_bol: &mut stdout_at_bol,
+                                            emit_json: &emit_json,
+                                        };
+                                        process_decoded_defmt_frames(dec.as_mut(), &mut render_ctx);
                                     }
                                 }
                                 DemuxedWireItem::CliBytes(cli_bytes) => {
-                                    if opts.show_raw_cli && !shown_raw_cli_once && !opts.json_events
+                                    if output_cfg.show_raw_cli
+                                        && !shown_raw_cli_once
+                                        && !output_cfg.json_events
                                     {
                                         shown_raw_cli_once = true;
                                         println!(
@@ -830,7 +740,7 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
                                         let _ = lw.write_all(&cli_bytes);
                                         let _ = lw.flush();
                                     }
-                                    if opts.json_events {
+                                    if output_cfg.json_events {
                                         for ev in cli_chunk_parser.push_bytes(&cli_bytes) {
                                             emit_json(&ev);
                                         }
@@ -864,7 +774,7 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
             loop {
                 match stdin_rx.try_recv() {
                     Ok(input_bytes) => {
-                        if opts.raw {
+                        if behavior.raw {
                             pending_down_frames.push_back(input_bytes);
                         } else if let Ok(frames) = wire_session.encode_cli_input(&input_bytes) {
                             for f in frames {
@@ -903,7 +813,7 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
             }
 
             // 3. Poll lifecycle & `ShellIdle` once both up and down pipes are empty
-            if opts.json_events {
+            if output_cfg.json_events {
                 if let Ok((up_empty, down_empty)) = transport.are_pipes_empty() {
                     let passive_flags = transport.read_passive_status_flags().ok().flatten();
                     let (boot_ev_opt, idle_epoch_opt) = wire_session.poll_lifecycle_flags(
@@ -920,10 +830,12 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
                 }
             }
 
-            if shutdown_requested.load(std::sync::atomic::Ordering::SeqCst) {
+            if shutdown_requested.load(std::sync::atomic::Ordering::SeqCst)
+                || (stream_cli && stdin_eof.load(std::sync::atomic::Ordering::SeqCst))
+            {
                 running = false;
             }
-            if let Some(secs) = opts.duration {
+            if let Some(secs) = behavior.duration {
                 if start_time.elapsed().as_secs() >= secs {
                     running = false;
                 }
@@ -940,7 +852,7 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
         drop(probe_rs_session_store);
         drop(gdb_client_store);
 
-        if opts.json_events {
+        if output_cfg.json_events {
             for ev in cli_chunk_parser.flush_remaining() {
                 emit_json(&ev);
             }
@@ -968,19 +880,25 @@ pub fn run_wire_session(opts: WireSessionOptions<'_>) -> Result<(), Box<dyn std:
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+struct DefmtRenderContext<'a, R, F>
+where
+    R: addr2line::gimli::Reader<Offset = usize>,
+    F: Fn(&HostCliEvent),
+{
+    locations: &'a Option<BTreeMap<u64, defmt_decoder::Location>>,
+    addr2line_ctx: &'a Option<addr2line::Context<R>>,
+    table: Option<&'a Table>,
+    output: &'a WireOutputConfig<'a>,
+    log_file_writer: &'a mut Option<io::BufWriter<std::fs::File>>,
+    live_trace_processor: &'a mut LiveTraceStreamProcessor,
+    pending_completions: &'a mut Vec<HostCliEvent>,
+    stdout_at_bol: &'a mut bool,
+    emit_json: &'a F,
+}
+
 fn process_decoded_defmt_frames<R, F>(
     dec: &mut dyn defmt_decoder::StreamDecoder,
-    locations: &Option<std::collections::BTreeMap<u64, defmt_decoder::Location>>,
-    addr2line_ctx: &Option<addr2line::Context<R>>,
-    table: Option<&Table>,
-    json_events: bool,
-    trace: bool,
-    log_file_writer: &mut Option<io::BufWriter<std::fs::File>>,
-    live_trace_processor: &mut LiveTraceStreamProcessor,
-    pending_completions: &mut Vec<HostCliEvent>,
-    stdout_at_bol: &mut bool,
-    emit_json: &F,
+    ctx: &mut DefmtRenderContext<'_, R, F>,
 ) where
     R: addr2line::gimli::Reader<Offset = usize>,
     F: Fn(&HostCliEvent),
@@ -991,7 +909,8 @@ fn process_decoded_defmt_frames<R, F>(
                 let plain_line = frame.display(false).to_string();
                 let line_str_raw = frame.display(true).to_string();
 
-                let module_path = locations
+                let module_path = ctx
+                    .locations
                     .as_ref()
                     .and_then(|locs| locs.get(&frame.index()))
                     .map(|loc| loc.module.as_str());
@@ -1005,32 +924,32 @@ fn process_decoded_defmt_frames<R, F>(
                 let raw_msg = frame.display_message().to_string();
 
                 if frame.level().is_none() {
-                    if let Some(ref mut lw) = log_file_writer {
+                    if let Some(ref mut lw) = ctx.log_file_writer {
                         let _ = writeln!(lw, "{}", raw_msg);
                         let _ = lw.flush();
                     }
-                    if json_events {
+                    if ctx.output.json_events {
                         for cli_ev in decode_defmt_println_to_cli_events(&raw_msg) {
-                            emit_json(&cli_ev);
+                            (ctx.emit_json)(&cli_ev);
                         }
-                    } else if log_file_writer.is_none() {
-                        if !*stdout_at_bol {
+                    } else if ctx.log_file_writer.is_none() {
+                        if !*ctx.stdout_at_bol {
                             println!();
                         }
                         println!("{}", raw_msg);
-                        *stdout_at_bol = true;
+                        *ctx.stdout_at_bol = true;
                     }
                     continue;
                 }
 
-                if json_events {
-                    for trace_ev in live_trace_processor.process_defmt_frame(
+                if ctx.output.json_events {
+                    for trace_ev in ctx.live_trace_processor.process_defmt_frame(
                         &plain_line,
                         &raw_msg,
                         clean_module.as_deref(),
                         device_ts,
                     ) {
-                        emit_json(&trace_ev);
+                        (ctx.emit_json)(&trace_ev);
                     }
                 }
 
@@ -1042,7 +961,7 @@ fn process_decoded_defmt_frames<R, F>(
                     }
                     Ok(false) => {}
                 }
-                match handle_intercepted_crash_dump(&plain_line, addr2line_ctx, table) {
+                match handle_intercepted_crash_dump(&plain_line, ctx.addr2line_ctx, ctx.table) {
                     Ok(true) => continue,
                     Err(e) => {
                         eprintln!("Error parsing crash dump: {}", e);
@@ -1051,9 +970,11 @@ fn process_decoded_defmt_frames<R, F>(
                     Ok(false) => {}
                 }
 
-                if trace {
-                    let (file, line, ns) = if let Some(loc) =
-                        locations.as_ref().and_then(|locs| locs.get(&frame.index()))
+                if ctx.output.trace {
+                    let (file, line, ns) = if let Some(loc) = ctx
+                        .locations
+                        .as_ref()
+                        .and_then(|locs| locs.get(&frame.index()))
                     {
                         (
                             loc.file.display().to_string(),
@@ -1095,15 +1016,15 @@ fn process_decoded_defmt_frames<R, F>(
                     }
                 }
 
-                if let Some(ref mut lw) = log_file_writer {
+                if let Some(ref mut lw) = ctx.log_file_writer {
                     if !line_str.contains("Device Telemetry: ") {
                         let _ = writeln!(lw, "[DEFMT] {}", plain_line);
                         let _ = lw.flush();
                     }
                 }
-                if json_events {
+                if ctx.output.json_events {
                     if !line_str.contains("Device Telemetry: ") {
-                        emit_json(&HostCliEvent::Defmt {
+                        (ctx.emit_json)(&HostCliEvent::Defmt {
                             level: extract_defmt_level(&plain_line).to_string(),
                             module: clean_module.clone(),
                             device_ts: device_ts_sec,
@@ -1113,166 +1034,19 @@ fn process_decoded_defmt_frames<R, F>(
                     }
                     if let Some(comp_ev) = detect_shell_completion_event(&plain_line, device_ts_sec)
                     {
-                        pending_completions.push(comp_ev);
+                        ctx.pending_completions.push(comp_ev);
                     }
-                } else if log_file_writer.is_none() && !line_str.contains("Device Telemetry: ") {
-                    if !*stdout_at_bol {
+                } else if ctx.log_file_writer.is_none() && !line_str.contains("Device Telemetry: ")
+                {
+                    if !*ctx.stdout_at_bol {
                         println!();
                     }
                     println!("{}", line_str);
-                    *stdout_at_bol = true;
+                    *ctx.stdout_at_bol = true;
                 }
             }
             Err(defmt_decoder::DecodeError::UnexpectedEof) => break,
             Err(defmt_decoder::DecodeError::Malformed) => break,
         }
     }
-}
-
-fn split_cbor_display(s: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut bracket_level = 0;
-
-    let s = s.trim();
-    let s = if s.starts_with('[') && s.ends_with(']') {
-        &s[1..s.len() - 1]
-    } else {
-        s
-    };
-
-    for c in s.chars() {
-        match c {
-            '"' => {
-                in_quotes = !in_quotes;
-                current.push(c);
-            }
-            '[' => {
-                if !in_quotes {
-                    bracket_level += 1;
-                }
-                current.push(c);
-            }
-            ']' => {
-                if !in_quotes {
-                    bracket_level -= 1;
-                }
-                current.push(c);
-            }
-            ',' if !in_quotes && bracket_level == 0 => {
-                parts.push(current.trim().to_string());
-                current.clear();
-            }
-            _ => current.push(c),
-        }
-    }
-    if !current.is_empty() {
-        parts.push(current.trim().to_string());
-    }
-    parts
-}
-
-fn parse_u32(s: &str) -> u32 {
-    let s = s.trim();
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).unwrap_or(0)
-    } else {
-        s.parse::<u32>().unwrap_or(0)
-    }
-}
-
-fn decode_hex(s: &str) -> Vec<u8> {
-    let s = s.trim().trim_start_matches("h'").trim_end_matches('\'');
-    let mut bytes = Vec::new();
-    let mut chars = s.chars().filter(|c| c.is_ascii_hexdigit());
-    while let (Some(c1), Some(c2)) = (chars.next(), chars.next()) {
-        let hex_str: String = [c1, c2].iter().collect();
-        if let Ok(b) = u8::from_str_radix(&hex_str, 16) {
-            bytes.push(b);
-        }
-    }
-    bytes
-}
-
-fn handle_intercepted_crash_dump<R>(
-    log_line: &str,
-    context: &Option<addr2line::Context<R>>,
-    defmt_table: Option<&defmt_decoder::Table>,
-) -> Result<bool, &'static str>
-where
-    R: addr2line::gimli::Reader<Offset = usize>,
-{
-    const MAX_CORES: usize = 2;
-
-    let Some(idx) = log_line.find("Crash Dump: ") else {
-        return Ok(false);
-    };
-    let array_str = &log_line[idx + "Crash Dump: ".len()..];
-    let parts = split_cbor_display(array_str);
-    if parts.len() < 4 {
-        return Err("Malformed crash dump: CBOR array has fewer than 4 elements");
-    }
-
-    let revision_hash = parts[0].trim_matches('"').to_string();
-    let system_logs = decode_hex(&parts[1]);
-    let uuid_bytes = decode_hex(&parts[2]);
-    let mut uuid = [0u8; 16];
-    if uuid_bytes.len() == 16 {
-        uuid.copy_from_slice(&uuid_bytes);
-    }
-
-    let core_parts = split_cbor_display(&parts[3]);
-    if core_parts.is_empty() {
-        return Err("Malformed crash dump: no cores in CBOR cores array");
-    }
-
-    let parse_core = |core_str: &str| -> Result<platform::types::CoreDump, &'static str> {
-        let fields = split_cbor_display(core_str);
-        if fields.len() < 10 {
-            return Err("Malformed core dump: fewer than 10 elements in CoreDump array");
-        }
-        let bt_str = fields[7].trim_matches(|c| c == '[' || c == ']');
-        let backtrace: Vec<u32> = if bt_str.trim().is_empty() {
-            Vec::new()
-        } else {
-            bt_str.split(',').map(parse_u32).collect()
-        };
-        let mut bt = [0u32; 32];
-        for (i, &val) in backtrace.iter().enumerate().take(32) {
-            bt[i] = val;
-        }
-        Ok(platform::types::CoreDump {
-            r0: parse_u32(&fields[0]),
-            r1: parse_u32(&fields[1]),
-            r2: parse_u32(&fields[2]),
-            r3: parse_u32(&fields[3]),
-            sp: parse_u32(&fields[4]),
-            lr: parse_u32(&fields[5]),
-            pc: parse_u32(&fields[6]),
-            backtrace: bt,
-            backtrace_len: parse_u32(&fields[8]),
-            panicked: fields[9].trim().parse::<bool>().unwrap_or(false),
-        })
-    };
-
-    let mut cores = [platform::types::CoreDump::new(); MAX_CORES];
-    for (i, part) in core_parts.iter().enumerate().take(MAX_CORES) {
-        cores[i] = parse_core(part)?;
-    }
-
-    let dump = platform::types::CrashDump {
-        revision_hash: &revision_hash,
-        system_logs: &system_logs,
-        uuid,
-        cores,
-    };
-
-    tool_common::print_crash_dump(
-        "🔥 TARGET DEVICE CRASH DETECTED 🔥",
-        &dump,
-        context,
-        defmt_table,
-    );
-    Ok(true)
 }
