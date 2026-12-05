@@ -8,7 +8,7 @@
 | :--- | :--- |
 | **Review Date** | `2026-11-22 02:54:26 UTC` |
 | **Revisions** | `a69674ff82d4db28d2efa65acb5cf0efbfb71ce7` |
-| **Overall Verdict** | **`CHANGES_REQUESTED`** |
+| **Overall Verdict** | **`IN_REVIEW`** |
 | **Review Progress** | `0/12 files reviewed (0%)` |
 | **Total Comments** | `2 findings` |
 
@@ -29,13 +29,15 @@
 <!-- comment-commit: a69674ff82d4db28d2efa65acb5cf0efbfb71ce7 -->
 <!-- comment-status: RESOLVED -->
 
-```
+```rust
 while let Some(lt_pos) = cursor.find('<') {
 ```
 
 > **Reviewer (Reviewer)**: I’d rather load this into a DOM structure and search by tag/attr that way
 
 > **Resolution**: Loaded target.xml into roxmltree::Document DOM (allow_dtd: true) and queried <feature>/<reg> elements and group/regnum attributes directly.
+
+### [`tools/repro_gdb_break_and_step.py`](file:///Users/<username>/gh/firmware/tools/repro_gdb_break_and_step.py) — ⏳ `PENDING`
 
 ### [`tools/repro_gdb_break_and_step.py`](file:///Users/<username>/gh/firmware/tools/repro_gdb_break_and_step.py) — ⏳ `PENDING`
 

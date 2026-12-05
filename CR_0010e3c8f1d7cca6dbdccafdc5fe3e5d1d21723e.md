@@ -8,7 +8,7 @@
 | :--- | :--- |
 | **Review Date** | `2026-11-22 02:54:26 UTC` |
 | **Revisions** | `0010e3c8f1d7cca6dbdccafdc5fe3e5d1d21723e` |
-| **Overall Verdict** | **`CHANGES_REQUESTED`** |
+| **Overall Verdict** | **`IN_REVIEW`** |
 | **Review Progress** | `0/14 files reviewed (0%)` |
 | **Total Comments** | `2 findings` |
 
@@ -29,7 +29,7 @@
 <!-- comment-commit: 0010e3c8f1d7cca6dbdccafdc5fe3e5d1d21723e -->
 <!-- comment-status: RESOLVED -->
 
-```
+```toml
 { name = "reg16", type = "bool", attributes = ["#[arg(long = \"reg16\")]"], help = "Use 16-bit big-endian register address" },
     { name = "bus", type = "string", attributes = ["#[arg(short = 'b', long = \"bus\")]"], help = "Target bus name" },
     { name = "arg1", type = "string", max_len = 16, attributes = [], help = "7-bit I2C device address (hex 0x.. or decimal)" },
@@ -43,12 +43,14 @@
 
 ### [`tools/host_debug/tests/host_debug_tests.rs`](file:///Users/<username>/gh/firmware/tools/host_debug/tests/host_debug_tests.rs) — ⏳ `PENDING`
 
+### [`tools/host_debug/tests/host_debug_tests.rs`](file:///Users/<username>/gh/firmware/tools/host_debug/tests/host_debug_tests.rs) — ⏳ `PENDING`
+
 #### **[MUST FIX]** [tools/host_debug/tests/host_debug_tests.rs:L1891-L1908](file:///Users/<username>/gh/firmware/tools/host_debug/tests/host_debug_tests.rs#L1891-L1908)
 <!-- comment-uuid: 9a615d05-5a24-47ea-a4b7-9b507c7026e2 -->
 <!-- comment-commit: 0010e3c8f1d7cca6dbdccafdc5fe3e5d1d21723e -->
 <!-- comment-status: RESOLVED -->
 
-```
+```rust
 // 4. Verify DOM-based `parse_expedited_regnums_from_target_xml` ignores XML comments, supports
     // single-quoted attributes, falls back to the first `<feature>` when `group` is omitted, and handles invalid XML.
     let commented_xml = r#"<?xml version="1.0"?>

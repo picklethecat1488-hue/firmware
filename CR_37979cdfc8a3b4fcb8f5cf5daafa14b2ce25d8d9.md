@@ -8,7 +8,7 @@
 | :--- | :--- |
 | **Review Date** | `2026-11-22 02:54:26 UTC` |
 | **Revisions** | `37979cdfc8a3b4fcb8f5cf5daafa14b2ce25d8d9` |
-| **Overall Verdict** | **`CHANGES_REQUESTED`** |
+| **Overall Verdict** | **`IN_REVIEW`** |
 | **Review Progress** | `0/3 files reviewed (0%)` |
 | **Total Comments** | `1 findings` |
 
@@ -29,7 +29,7 @@
 <!-- comment-commit: 37979cdfc8a3b4fcb8f5cf5daafa14b2ce25d8d9 -->
 <!-- comment-status: RESOLVED -->
 
-```
+```html
 try {
         const resp = await fetch("/api/target_bug", {
           method: "POST",

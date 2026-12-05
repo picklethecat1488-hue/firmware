@@ -8,7 +8,7 @@
 | :--- | :--- |
 | **Review Date** | `2026-11-22 02:54:26 UTC` |
 | **Revisions** | `cab1adb9bad32fc849a8ad13e9eabecb55f8b9dc` |
-| **Overall Verdict** | **`CHANGES_REQUESTED`** |
+| **Overall Verdict** | **`IN_REVIEW`** |
 | **Review Progress** | `0/11 files reviewed (0%)` |
 | **Total Comments** | `1 findings` |
 
@@ -29,7 +29,7 @@
 <!-- comment-commit: cab1adb9bad32fc849a8ad13e9eabecb55f8b9dc -->
 <!-- comment-status: RESOLVED -->
 
-```
+```rust
 CORTEX_M_MEMORY_MAP_XML,
 ```
 
