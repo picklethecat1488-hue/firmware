@@ -9,15 +9,17 @@ pub const ANSI_CLEAR_LINE: &str = "\x1b[2K";
 /// Structured single-line JSON event emitted by `host_cli --json-events` on stdout.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostCliEvent {
-    /// Emitted once RTT channels have been resolved and bound on the target.
+    /// Emitted once wire streams and transport have been resolved and bound on the target.
     SessionStarted {
         /// Target chip identifier (e.g. `"rp2040"` or `"MCXN947"`).
         chip: String,
-        /// Whether Up Channel 0 (`defmt`) is active.
+        /// Active physical wire transport (`"swd"`, `"uart"`, or `"ble"`).
+        transport: String,
+        /// Whether the `defmt` log stream is active.
         defmt: bool,
-        /// Whether Up Channel 1 (`cli`) is active.
+        /// Whether the target-to-host `cli` stream is active.
         cli_up: bool,
-        /// Whether Down Channel 0 (`cli`) is active.
+        /// Whether the host-to-target `cli` stream is active.
         cli_down: bool,
     },
     /// Decoded target `defmt` log frame.
@@ -101,12 +103,14 @@ impl HostCliEvent {
         let value = match self {
             Self::SessionStarted {
                 chip,
+                transport,
                 defmt,
                 cli_up,
                 cli_down,
             } => json!({
                 "event": "session_started",
                 "chip": chip,
+                "transport": transport,
                 "defmt": defmt,
                 "cli_up": cli_up,
                 "cli_down": cli_down,
@@ -198,6 +202,22 @@ pub fn extract_defmt_level(plain_line: &str) -> &'static str {
         }
     }
     "INFO"
+}
+
+/// Convert a decoded `defmt::println!` payload (`frame.level().is_none()`) into [`HostCliEvent::CliOutput`] events.
+///
+/// Splits multi-line payloads (such as welcome banners and table rows) on `\n`, strips `\r` and
+/// ANSI erase-line redraw markers, and omits blank lines to match [`CliChunkParser`] semantics.
+pub fn decode_defmt_println_to_cli_events(msg: &str) -> Vec<HostCliEvent> {
+    let mut events = Vec::new();
+    for raw_line in msg.split('\n') {
+        let cleaned = raw_line.trim_matches('\r').replace(ANSI_CLEAR_LINE, "");
+        if cleaned.trim().is_empty() {
+            continue;
+        }
+        events.push(HostCliEvent::CliOutput { text: cleaned });
+    }
+    events
 }
 
 /// Inspect a decoded `defmt` frame for shell command completion markers.

@@ -5,14 +5,14 @@
 use crate::tracing;
 use crate::I2cToPeripheralError;
 use embedded_hal_async::i2c::I2c;
-use model::calibration::{ApplyCalibration, Calibration, TwoPointCalibration};
+use model::calibration::{ApplyCalibration, Calibration, CalibrationError, TwoPointCalibration};
 use model::interfaces::{Probeable, ProximitySensor, WaitableMeasurement};
 use model::types::{Direction, PeripheralError, SensorReading};
 
 macro_rules! log_warn {
     ($fmt:literal $(, $arg:expr)*) => {
         #[cfg(all(target_arch = "arm", target_os = "none"))]
-        defmt::warn!($fmt, "VL53L0X" $(, $arg)*);
+        defmt::warn!($fmt $(, $arg)*);
     };
 }
 
@@ -165,10 +165,10 @@ impl<I: I2c> Vl53l0x<I> {
             });
         if let Err(ref _e) = res {
             log_warn!(
-                "{}: Failed to locate or set address to 0x{:02x} (current address: 0x{:02x}): {:?}",
+                "Failed to locate or set address to 0x{:02x} (current address: 0x{:02x}): {:?}",
                 new_address,
                 self.address,
-                defmt::Debug2Format(_e)
+                _e
             );
         }
         res?;
@@ -278,9 +278,9 @@ impl<I: I2c> Vl53l0x<I> {
             });
         if let Err(ref _e) = res {
             log_warn!(
-                "{}: Failed to clear interrupt at address 0x{:02x}: {:?}",
+                "Failed to clear interrupt at address 0x{:02x}: {:?}",
                 self.address,
-                defmt::Debug2Format(_e)
+                _e
             );
         }
         res
@@ -304,9 +304,9 @@ impl<I: I2c> Vl53l0x<I> {
             });
         if let Err(ref _e) = res {
             log_warn!(
-                "{}: Failed to set timing budget at address 0x{:02x}: {:?}",
+                "Failed to set timing budget at address 0x{:02x}: {:?}",
                 self.address,
-                defmt::Debug2Format(_e)
+                _e
             );
         }
         res
@@ -323,10 +323,10 @@ impl<I: I2c> Vl53l0x<I> {
             .map_err(|e| e.to_i2c_error(self.address as u16, 0x44));
         if let Err(ref _e) = res {
             log_warn!(
-                "{}: Failed to set signal rate limit to {} at address 0x{:02x}: {:?}",
+                "Failed to set signal rate limit to {} at address 0x{:02x}: {:?}",
                 limit_mcps,
                 self.address,
-                defmt::Debug2Format(_e)
+                _e
             );
         }
         res
@@ -609,7 +609,7 @@ impl<I: I2c> Calibration for Vl53l0x<I> {
 impl<I: I2c> ApplyCalibration for Vl53l0x<I> {
     type Input = SensorReading;
     type Output = SensorReading;
-    type Error = &'static str;
+    type Error = CalibrationError;
 
     #[cfg_attr(
         all(target_arch = "arm", feature = "sensors-core"),
@@ -624,7 +624,7 @@ impl<I: I2c> ApplyCalibration for Vl53l0x<I> {
                     Ok(reading)
                 }
             }
-            _ => Err("Non-proximity reading cannot be calibrated"),
+            _ => Err(CalibrationError::NonProximityReading),
         }
     }
 }

@@ -1,4 +1,3 @@
-use core::fmt::Write;
 use minicbor::{Decode, Encode};
 use model::types::SystemLedState;
 
@@ -82,7 +81,8 @@ impl Default for LogBuffer {
     }
 }
 
-impl Write for LogBuffer {
+#[cfg(not(all(target_arch = "arm", target_os = "none")))]
+impl core::fmt::Write for LogBuffer {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         self.write_frame(s.as_bytes());
         Ok(())
@@ -146,13 +146,21 @@ pub struct CorePanicState {
     pub message_len: u8,
 }
 
-#[cfg(all(target_arch = "arm", target_os = "none"))]
+#[cfg(all(
+    target_arch = "arm",
+    target_os = "none",
+    not(feature = "deferred-strings")
+))]
 struct BufferWriter<'a> {
     buf: &'a mut [u8],
     pos: usize,
 }
 
-#[cfg(all(target_arch = "arm", target_os = "none"))]
+#[cfg(all(
+    target_arch = "arm",
+    target_os = "none",
+    not(feature = "deferred-strings")
+))]
 impl<'a> core::fmt::Write for BufferWriter<'a> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         let bytes = s.as_bytes();
@@ -294,12 +302,21 @@ impl CorePanicState {
         }
 
         let mut msg_buf = [0u8; 64];
-        let mut writer = BufferWriter {
-            buf: &mut msg_buf,
-            pos: 0,
+        #[cfg(not(feature = "deferred-strings"))]
+        let message_len = {
+            let mut writer = BufferWriter {
+                buf: &mut msg_buf,
+                pos: 0,
+            };
+            let _ = core::fmt::write(&mut writer, format_args!("{}", info.message()));
+            writer.pos as u8
         };
-        let _ = core::fmt::write(&mut writer, format_args!("{}", info.message()));
-        let message_len = writer.pos as u8;
+        #[cfg(feature = "deferred-strings")]
+        let message_len = {
+            let _ = info;
+            let _ = &mut msg_buf;
+            0u8
+        };
 
         Self {
             panicked: core::sync::atomic::AtomicBool::new(false),
@@ -548,39 +565,152 @@ impl ProgramMetadataCompact {
     }
 }
 
-/// Deferred project strings and partition table stored only inside the host `.elf` file
-/// (`.program_metadata_elf` `0 (INFO)` section — zero target flash footprint).
-#[derive(Clone, Encode, Decode)]
+/// Maximum byte capacity for the deferred `.program_metadata_elf` `0 (INFO)` CBOR table (`0` bytes in target Flash).
+pub const ELF_PROGRAM_METADATA_CAP: usize = 768;
+
+/// Supported physical wire transport kinds for a multiplexed firmware stream.
+#[derive(Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
+#[cbor(index_only)]
+pub enum WireTransportKind {
+    /// SWD memory-mapped ring pipe (`_XER_WIRE` wrapping `_SEGGER_RTT`).
+    #[n(0)]
+    Swd = 0,
+    /// High-speed UART serial byte link.
+    #[n(1)]
+    Uart = 1,
+    /// Bluetooth Low Energy GATT byte stream.
+    #[n(2)]
+    Ble = 2,
+}
+
+impl WireTransportKind {
+    /// Canonical lowercase identifier (`"swd"`, `"uart"`, `"ble"`).
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Swd => "swd",
+            Self::Uart => "uart",
+            Self::Ble => "ble",
+        }
+    }
+
+    /// Parse a transport identifier string (`"swd"`, `"uart"`, `"ble"`, case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("swd") {
+            Some(Self::Swd)
+        } else if name.eq_ignore_ascii_case("uart") {
+            Some(Self::Uart)
+        } else if name.eq_ignore_ascii_case("ble") {
+            Some(Self::Ble)
+        } else {
+            None
+        }
+    }
+}
+
+/// Allowed traffic direction for a declared firmware wire stream.
+#[derive(Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
+#[cbor(index_only)]
+pub enum WireStreamDirection {
+    /// Target-to-host stream only (`"up"`).
+    #[n(0)]
+    Up = 0,
+    /// Host-to-target stream only (`"down"`).
+    #[n(1)]
+    Down = 1,
+    /// Bidirectional target and host stream (`"up_down"`).
+    #[n(2)]
+    UpDown = 2,
+}
+
+impl WireStreamDirection {
+    /// Canonical lowercase identifier (`"up"`, `"down"`, `"up_down"`).
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+            Self::UpDown => "up_down",
+        }
+    }
+}
+
+/// Payload string encoding for a declared firmware wire stream.
+#[derive(Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
+#[cbor(index_only)]
+pub enum WireStreamEncoding {
+    /// Deferred `.defmt` structured log and `cli_writeln!` frame encoding (`"defmt"`).
+    #[n(0)]
+    Defmt = 0,
+    /// UTF-8 console / interactive shell string encoding (`"utf8"`).
+    #[n(1)]
+    Utf8 = 1,
+}
+
+impl WireStreamEncoding {
+    /// Canonical lowercase identifier (`"defmt"`, `"utf8"`).
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Defmt => "defmt",
+            Self::Utf8 => "utf8",
+        }
+    }
+}
+
+/// Compile-time stream descriptor emitted into `.program_metadata_elf` (`0 (INFO)`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
+pub struct StreamMetadata<'a> {
+    /// Logical stream identifier (`0` = `defmt`, `1` = `cli`, etc.).
+    pub id: u8,
+    /// Human-readable stream name (`"defmt"`, `"cli"`).
+    pub name: &'a str,
+    /// Stream-specific wire protocol version (`1`).
+    pub protocol_version: u8,
+    /// Stream direction (`Up`, `Down`, `UpDown`).
+    pub direction: WireStreamDirection,
+    /// Stream string encoding (`Defmt`, `Utf8`).
+    pub encoding: WireStreamEncoding,
+    /// Supported physical transports for this stream (`Swd`, `Uart`, `Ble`).
+    pub transports: &'a [WireTransportKind],
+    /// Optional target-to-host pipe size budget in bytes.
+    pub up_size: Option<u32>,
+    /// Optional host-to-target pipe size budget in bytes.
+    pub down_size: Option<u32>,
+}
+
+/// Deferred project strings, partition table, and stream descriptors stored only inside the host
+/// `.elf` file (`.program_metadata_elf` `0 (INFO)` section — zero target flash footprint).
+#[derive(Clone)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
 pub struct ProjectMetadata<'a> {
     /// Chip name (e.g. "rp2040", "MCXN947").
-    #[n(0)]
     pub chip: &'a str,
     /// Flash write alignment/size in bytes.
-    #[n(1)]
     pub flash_write_size: u32,
     /// Flash erase sector size in bytes.
-    #[n(2)]
     pub flash_erase_size: u32,
     /// Stack scan limit in words.
-    #[n(3)]
     pub stack_scan_limit: u32,
     /// Flash base address (e.g. `0x1000_0000`).
-    #[n(4)]
     pub flash_start: u32,
     /// Array of partition metadata (`0 = fs`, `1 = telemetry`, `2 = metadata`).
-    #[n(5)]
     pub partitions: [PartitionMetadata; 3],
     /// Canonical board type identifier (e.g. `"rp2040_flash_2mb"`, `"carrier_board"`).
-    #[n(6)]
     pub board_type: &'a str,
     /// Compiled Cargo binary target name (e.g. `"cat_detector_shell"`, `"cat_detector_app"`).
-    #[n(7)]
     pub bin_name: Option<&'a str>,
+    /// Declared multiplexed wire streams for this board.
+    pub streams: &'a [StreamMetadata<'a>],
 }
 
 impl<'a> ProjectMetadata<'a> {
-    /// Statically serialize deferred ELF string & partition metadata prefixed by its 16-bit CRC-16-CCITT.
+    /// Statically serialize deferred ELF string, partition, and stream metadata prefixed by its 16-bit CRC-16-CCITT.
     #[allow(clippy::too_many_arguments)]
     pub const fn serialize_elf_table(
         chip: &'a str,
@@ -596,9 +726,10 @@ impl<'a> ProjectMetadata<'a> {
         telemetry_size: u32,
         metadata_address: u32,
         metadata_size: u32,
-    ) -> crate::cbor::ConstCborWriter<256> {
-        crate::cbor::ConstCborWriter::<256>::new()
-            .write_array_header(8)
+        streams: &[StreamMetadata<'a>],
+    ) -> crate::cbor::ConstCborWriter<ELF_PROGRAM_METADATA_CAP> {
+        let mut writer = crate::cbor::ConstCborWriter::<ELF_PROGRAM_METADATA_CAP>::new()
+            .write_array_header(9)
             .write_str(chip)
             .write_u32(flash_write_size)
             .write_u32(flash_erase_size)
@@ -622,11 +753,36 @@ impl<'a> ProjectMetadata<'a> {
             .write_u32(metadata_size)
             .write_str(board_type)
             .write_str(bin_name)
-            .prepend_crc16()
+            .write_array_header(streams.len() as u8);
+
+        let mut s_idx = 0;
+        while s_idx < streams.len() {
+            let s = &streams[s_idx];
+            writer = writer
+                .write_array_header(8)
+                .write_u32(s.id as u32)
+                .write_str(s.name)
+                .write_u32(s.protocol_version as u32)
+                .write_u32(s.direction as u32)
+                .write_u32(s.encoding as u32)
+                .write_array_header(s.transports.len() as u8);
+
+            let mut t_idx = 0;
+            while t_idx < s.transports.len() {
+                writer = writer.write_u32(s.transports[t_idx] as u32);
+                t_idx += 1;
+            }
+            writer = writer.write_opt_u32(s.up_size).write_opt_u32(s.down_size);
+            s_idx += 1;
+        }
+
+        writer.prepend_crc16()
     }
 
     /// Extract the big-endian 16-bit CRC-16-CCITT prefix from a serialized ELF table writer.
-    pub const fn writer_crc16(writer: &crate::cbor::ConstCborWriter<256>) -> u16 {
+    pub const fn writer_crc16(
+        writer: &crate::cbor::ConstCborWriter<ELF_PROGRAM_METADATA_CAP>,
+    ) -> u16 {
         ((writer.buf[0] as u16) << 8) | (writer.buf[1] as u16)
     }
 
@@ -648,9 +804,10 @@ impl<'a> ProjectMetadata<'a> {
         telemetry_size: u32,
         metadata_address: u32,
         metadata_size: u32,
+        streams: &[StreamMetadata<'a>],
     ) -> (
         crate::cbor::ConstCborWriter<COMPACT_PROGRAM_METADATA_CAP>,
-        crate::cbor::ConstCborWriter<256>,
+        crate::cbor::ConstCborWriter<ELF_PROGRAM_METADATA_CAP>,
     ) {
         let elf_writer = Self::serialize_elf_table(
             chip,
@@ -666,6 +823,7 @@ impl<'a> ProjectMetadata<'a> {
             telemetry_size,
             metadata_address,
             metadata_size,
+            streams,
         );
         let elf_crc = Self::writer_crc16(&elf_writer);
         let board_crc = crate::cbor::crc16_ccitt(board_type.as_bytes());
@@ -966,30 +1124,33 @@ macro_rules! define_project_metadata {
         telemetry_start: $telemetry_start:expr,
         telemetry_end: $telemetry_end:expr,
         metadata_start: $metadata_start:expr,
-        metadata_end: $metadata_end:expr $(,)?
+        metadata_end: $metadata_end:expr,
+        streams: $streams:expr $(,)?
     ) => {
-        const ELF_METADATA_WRITER: $crate::cbor::ConstCborWriter<256> =
-            $crate::types::ProjectMetadata::serialize_elf_table(
-                $chip,
-                $board_type,
-                match option_env!("CARGO_BIN_NAME") {
-                    Some(bin) => bin,
-                    None => env!("CARGO_PKG_NAME"),
-                },
-                $flash_write_size as u32,
-                $flash_erase_size as u32,
-                $crate::types::STACK_SCAN_LIMIT,
-                $flash_base as u32,
-                // fs partition (kind = 0)
-                $flash_base + $fs_start,
-                $fs_end - $fs_start,
-                // telemetry partition (kind = 1)
-                $flash_base + $telemetry_start,
-                $telemetry_end - $telemetry_start,
-                // metadata partition (kind = 2)
-                $flash_base + $metadata_start,
-                $metadata_end - $metadata_start,
-            );
+        const ELF_METADATA_WRITER: $crate::cbor::ConstCborWriter<
+            { $crate::types::ELF_PROGRAM_METADATA_CAP },
+        > = $crate::types::ProjectMetadata::serialize_elf_table(
+            $chip,
+            $board_type,
+            match option_env!("CARGO_BIN_NAME") {
+                Some(bin) => bin,
+                None => env!("CARGO_PKG_NAME"),
+            },
+            $flash_write_size as u32,
+            $flash_erase_size as u32,
+            $crate::types::STACK_SCAN_LIMIT,
+            $flash_base as u32,
+            // fs partition (kind = 0)
+            $flash_base + $fs_start,
+            $fs_end - $fs_start,
+            // telemetry partition (kind = 1)
+            $flash_base + $telemetry_start,
+            $telemetry_end - $telemetry_start,
+            // metadata partition (kind = 2)
+            $flash_base + $metadata_start,
+            $metadata_end - $metadata_start,
+            $streams,
+        );
 
         const METADATA_WRITER: $crate::cbor::ConstCborWriter<
             { $crate::types::COMPACT_PROGRAM_METADATA_CAP },
@@ -1116,6 +1277,7 @@ pub enum ProximityAction {
 
 /// Battery status summary passed to features and stored on the system controller.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
 pub struct BatteryStatus {
     /// True if the battery level is critically low.
@@ -1142,22 +1304,6 @@ pub struct DeviceSupport {
     /// True if thermal monitoring is supported.
     pub thermal: bool,
 }
-
-macro_rules! dummy_debug {
-    ($ty:ident) => {
-        #[cfg(all(target_arch = "arm", target_os = "none"))]
-        impl core::fmt::Debug for $ty {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str(stringify!($ty))
-            }
-        }
-    };
-}
-
-dummy_debug!(GestureAction);
-dummy_debug!(ProximityAction);
-dummy_debug!(BatteryStatus);
-dummy_debug!(DeviceSupport);
 
 /// Safely get a mutable reference to a static Option variable.
 #[macro_export]

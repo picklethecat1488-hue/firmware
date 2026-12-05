@@ -343,12 +343,12 @@ impl model::calibration::Calibration for MockProximitySensor {
 impl model::calibration::ApplyCalibration for MockProximitySensor {
     type Input = SensorReading;
     type Output = SensorReading;
-    type Error = &'static str;
+    type Error = model::calibration::CalibrationError;
 
     fn apply_calibration(&self, reading: Self::Input) -> Result<Self::Output, Self::Error> {
         match reading {
             SensorReading::Proximity(_) => Ok(reading),
-            _ => Err("Non-proximity reading cannot be calibrated"),
+            _ => Err(model::calibration::CalibrationError::NonProximityReading),
         }
     }
 }
@@ -459,12 +459,12 @@ impl model::calibration::Calibration for DummyProximitySensor {
 impl model::calibration::ApplyCalibration for DummyProximitySensor {
     type Input = SensorReading;
     type Output = SensorReading;
-    type Error = &'static str;
+    type Error = model::calibration::CalibrationError;
 
     fn apply_calibration(&self, reading: Self::Input) -> Result<Self::Output, Self::Error> {
         match reading {
             SensorReading::Proximity(_) => Ok(reading),
-            _ => Err("Non-proximity reading cannot be calibrated"),
+            _ => Err(model::calibration::CalibrationError::NonProximityReading),
         }
     }
 }

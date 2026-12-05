@@ -3,6 +3,8 @@ use std::io::Read;
 /// A minimal GDB Remote Serial Protocol client for connecting to an active `host_debug` or GDB RSP server session.
 pub struct GdbClient {
     stream: std::net::TcpStream,
+    no_ack_mode: bool,
+    rx_buf: Vec<u8>,
 }
 
 impl GdbClient {
@@ -10,14 +12,44 @@ impl GdbClient {
     pub fn connect(addr: &str) -> Result<Self, String> {
         let stream = std::net::TcpStream::connect(addr)
             .map_err(|e| format!("Failed to connect to GDB server at {}: {:?}", addr, e))?;
-        let mut client = Self { stream };
-        // Perform initial handshake query
+        let _ = stream.set_nodelay(true);
+        let mut client = Self {
+            stream,
+            no_ack_mode: false,
+            rx_buf: Vec::with_capacity(2048),
+        };
+        // Perform initial handshake query and negotiate `QStartNoAckMode` when supported.
         let _ = client.send_packet("qSupported");
-        let _ = client.read_packet();
+        if let Ok(caps) = client.read_packet() {
+            if caps.contains("QStartNoAckMode+")
+                && client.send_packet("QStartNoAckMode").is_ok()
+                && client.read_packet().as_deref() == Ok("OK")
+            {
+                client.no_ack_mode = true;
+            }
+        }
         Ok(client)
     }
 
-    /// Sends a formatted RSP packet and reads the ACK.
+    fn fill_rx_until<F>(&mut self, mut predicate: F) -> Result<(), String>
+    where
+        F: FnMut(&[u8]) -> bool,
+    {
+        let mut scratch = [0u8; 2048];
+        while !predicate(&self.rx_buf) {
+            let n = self
+                .stream
+                .read(&mut scratch)
+                .map_err(|e| format!("GDB socket read failed: {:?}", e))?;
+            if n == 0 {
+                return Err("GDB server closed connection".to_string());
+            }
+            self.rx_buf.extend_from_slice(&scratch[..n]);
+        }
+        Ok(())
+    }
+
+    /// Sends a formatted RSP packet and reads the ACK (unless `QStartNoAckMode` is active).
     pub fn send_packet(&mut self, payload: &str) -> Result<(), String> {
         use std::io::Write as _;
         let mut checksum: u8 = 0;
@@ -29,55 +61,49 @@ impl GdbClient {
             .write_all(packet.as_bytes())
             .map_err(|e| format!("GDB write failed: {:?}", e))?;
 
+        if self.no_ack_mode {
+            return Ok(());
+        }
+
         // Read ACK '+'
-        let mut ack = [0u8; 1];
-        self.stream
-            .read_exact(&mut ack)
-            .map_err(|e| format!("GDB ACK read failed: {:?}", e))?;
-        if ack[0] != b'+' {
+        self.fill_rx_until(|buf| !buf.is_empty())?;
+        let ack = self.rx_buf.remove(0);
+        if ack != b'+' {
             return Err(format!(
                 "GDB server rejected packet: expected '+' but got {:?}",
-                ack[0] as char
+                ack as char
             ));
         }
         Ok(())
     }
 
-    /// Reads a formatted RSP packet payload and sends an ACK.
+    /// Reads a formatted RSP packet payload and sends an ACK (unless `QStartNoAckMode` is active).
     pub fn read_packet(&mut self) -> Result<String, String> {
-        use std::io::Read as _;
         use std::io::Write as _;
-        let mut buf = [0u8; 1];
-        // Wait for start of packet '$'
-        loop {
-            self.stream
-                .read_exact(&mut buf)
-                .map_err(|e| format!("GDB start read failed: {:?}", e))?;
-            if buf[0] == b'$' {
-                break;
+        self.fill_rx_until(|buf| {
+            if let Some(dollar) = buf.iter().position(|&b| b == b'$') {
+                if let Some(rel_hash) = buf[dollar + 1..].iter().position(|&b| b == b'#') {
+                    return buf.len() >= dollar + 1 + rel_hash + 3;
+                }
             }
-        }
-        // Read payload until '#'
-        let mut payload = Vec::new();
-        loop {
-            self.stream
-                .read_exact(&mut buf)
-                .map_err(|e| format!("GDB payload read failed: {:?}", e))?;
-            if buf[0] == b'#' {
-                break;
-            }
-            payload.push(buf[0]);
-        }
-        // Read 2 checksum bytes
-        let mut cksum = [0u8; 2];
-        self.stream
-            .read_exact(&mut cksum)
-            .map_err(|e| format!("GDB checksum read failed: {:?}", e))?;
+            false
+        })?;
 
-        // Send ACK '+'
-        self.stream
-            .write_all(b"+")
-            .map_err(|e| format!("GDB ACK write failed: {:?}", e))?;
+        let dollar = self.rx_buf.iter().position(|&b| b == b'$').unwrap();
+        let hash = dollar
+            + 1
+            + self.rx_buf[dollar + 1..]
+                .iter()
+                .position(|&b| b == b'#')
+                .unwrap();
+        let payload = self.rx_buf[dollar + 1..hash].to_vec();
+        self.rx_buf.drain(..hash + 3);
+
+        if !self.no_ack_mode {
+            self.stream
+                .write_all(b"+")
+                .map_err(|e| format!("GDB ACK write failed: {:?}", e))?;
+        }
 
         String::from_utf8(payload).map_err(|e| format!("Invalid UTF-8 in GDB response: {:?}", e))
     }

@@ -339,7 +339,9 @@ async def test_dual_core_gdb_reset_handler_to_loc(host: AsyncHostSessionClient) 
             step_elapsed = time.monotonic() - step_t0
             step_combined = f"{step_proc.stdout}\n{step_proc.stderr}"
             assert step_proc.returncode == 0, step_combined
-            assert step_elapsed < 30.0, f"10 single steps took {step_elapsed:.2f}s (>= 30s):\n{step_combined}"
+            assert step_elapsed < 10.0, (
+                f"12 single steps + attach/reset took {step_elapsed:.2f}s (>= 10s):\n{step_combined}"
+            )
             assert "Remote failure reply" not in step_combined, step_combined
             assert "Remote replied unexpectedly" not in step_combined, step_combined
     finally:

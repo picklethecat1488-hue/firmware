@@ -85,6 +85,21 @@ impl<const N: usize> ConstCborWriter<N> {
         self
     }
 
+    /// Writes a CBOR `null` simple value (`0xf6`).
+    pub const fn write_null(mut self) -> Self {
+        self.buf[self.len] = 0xf6;
+        self.len += 1;
+        self
+    }
+
+    /// Writes an optional `u32` as either its CBOR unsigned integer or CBOR `null` (`0xf6`).
+    pub const fn write_opt_u32(self, val: Option<u32>) -> Self {
+        match val {
+            Some(v) => self.write_u32(v),
+            None => self.write_null(),
+        }
+    }
+
     /// Writes a u32 value in CBOR format.
     pub const fn write_u32(mut self, val: u32) -> Self {
         if val <= 23 {

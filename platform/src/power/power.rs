@@ -156,7 +156,7 @@ impl<MutexRaw: RawMutex + 'static, const N: usize> PowerManager<MutexRaw, N> {
     pub fn acquire_wake_lock(&mut self, client_id: Option<u32>) {
         let id = client_id.unwrap_or(0);
         if id >= 32 {
-            panic!("WakeLock: client_id {} out of bounds!", id);
+            crate::target_panic!("WakeLock: client_id {} out of bounds!", id);
         }
         self.wake_locks |= 1 << id;
         self.inactive_ms = 0;
@@ -166,7 +166,7 @@ impl<MutexRaw: RawMutex + 'static, const N: usize> PowerManager<MutexRaw, N> {
     pub fn release_wake_lock(&mut self, client_id: Option<u32>) {
         let id = client_id.unwrap_or(0);
         if id >= 32 {
-            panic!("WakeLock: client_id {} out of bounds!", id);
+            crate::target_panic!("WakeLock: client_id {} out of bounds!", id);
         }
         self.wake_locks &= !(1 << id);
     }
