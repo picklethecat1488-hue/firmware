@@ -14,3 +14,4 @@ When host_debug serve starts with --reset (halted_on_reset=false), RP2040 PSM re
 #### Review Tasks & Functional Checklist
 
 - [ ] Set Flash hardware breakpoint (hbreak main), hit stop, single-step, and cleanly detach over host.py gdb-proxy after --reset without E0E slot exhaustion | `arm-none-eabi-gdb --nx --batch -ex 'set sysroot /' -ex 'source .vscode/cortex_debug_init.gdb' -ex 'target extended-remote | python3 -u tools/host.py debug gdb-proxy --core 0' -ex 'monitor reset halt' -ex 'maintenance flush register-cache' -ex 'hbreak main' -ex 'continue' -ex 'next' -ex 'detach' target/active_target.elf` <!-- id:121de1ce -->
+- [ ] Inspect host_debug stream logs to confirm zero false breakpoint slot exhaustion warnings when setting 1-4 Flash breakpoints | `python tools/host.py logs --stream debug --lines 30` <!-- id:3ad2b02a -->
