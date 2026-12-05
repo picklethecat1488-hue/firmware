@@ -2454,3 +2454,153 @@ fn test_vscode_single_step_turnaround_under_500ms_with_usb_latency_and_rtt_conte
     );
     assert_eq!(word, [5, 6, 7, 8]);
 }
+
+#[test]
+fn test_isa_backend_and_arm_target_hooks_isolation() {
+    use host_debug::arm::{
+        CORTEX_M_DEMCR_ADDR, CORTEX_M_DEMCR_VC_CORERESET_MASK, CORTEX_M_DHCSR_ADDR,
+        CORTEX_M_DHCSR_DBGKEY_ENABLE,
+    };
+    use host_debug::targets::{
+        create_arm_target_hooks, SramCachePolicy, TargetCoreMmio, RP2040_FLASH_BASE_ADDR,
+        RP2040_TIMER_DBGPAUSE_ADDR, RP2040_TIMER_DBGPAUSE_CORE0_ONLY,
+    };
+    use host_debug::{HaltedSramCache, InstructionSetBackend, ProcessorArch, ThumbIsaBackend};
+    use std::collections::BTreeMap;
+
+    struct MockTargetMmio {
+        core_count: usize,
+        halted: Vec<bool>,
+        pcs: Vec<u32>,
+        mmio_words: BTreeMap<(usize, u64), u32>,
+        writes: Vec<(usize, u64, u32)>,
+        flushes: Vec<usize>,
+    }
+
+    impl TargetCoreMmio for MockTargetMmio {
+        fn core_count(&self) -> usize {
+            self.core_count
+        }
+        fn core_halted(&mut self, core_idx: usize) -> Result<bool, String> {
+            Ok(*self.halted.get(core_idx).unwrap_or(&false))
+        }
+        fn read_pc(&mut self, core_idx: usize) -> Result<u32, String> {
+            Ok(*self.pcs.get(core_idx).unwrap_or(&0))
+        }
+        fn read_word_32(&mut self, core_idx: usize, addr: u64) -> Result<u32, String> {
+            Ok(*self.mmio_words.get(&(core_idx, addr)).unwrap_or(&0))
+        }
+        fn write_word_32(&mut self, core_idx: usize, addr: u64, value: u32) -> Result<(), String> {
+            self.mmio_words.insert((core_idx, addr), value);
+            self.writes.push((core_idx, addr, value));
+            Ok(())
+        }
+        fn flush_core(&mut self, core_idx: usize) -> Result<(), String> {
+            self.flushes.push(core_idx);
+            Ok(())
+        }
+    }
+
+    // 1. Verify `ThumbIsaBackend` implements `InstructionSetBackend` across ARMv6-M and ARMv8-M.
+    let v6_isa = ThumbIsaBackend::new(ProcessorArch::Armv6m);
+    let v8_isa = ThumbIsaBackend::new(ProcessorArch::Armv8m);
+    assert_eq!(v6_isa.isa_name(), "thumb");
+    assert_eq!(v8_isa.isa_name(), "thumb2");
+    assert_eq!(v6_isa.software_breakpoint_opcode(), &[0x00, 0xBE]);
+    assert_eq!(v6_isa.decode_sleep_hint_len(&[0x20, 0xBF, 0, 0]), Some(2));
+    assert_eq!(
+        v8_isa.decode_sleep_hint_len(&[0xAF, 0xF3, 0x03, 0x80]),
+        Some(4)
+    );
+    // `MOVS r3, #42` (`0x232A`) stepped from `0x1000_0100` to `0x1000_0102` dirties `r3` + `xPSR`.
+    let dirty = v6_isa
+        .step_dirty_regs(
+            &[0x2A, 0x23, 0, 0],
+            0x1000_0100,
+            0x1000_0102,
+            Some(0x0100_0000),
+        )
+        .expect("16-bit MOVS must produce dirty summary");
+    assert_eq!(dirty.dirty_gpr_mask, 1 << 3);
+    assert!(dirty.dirty_status_reg);
+
+    // 2. Verify `Rp2040TargetHooks` configures `TIMER.DBGPAUSE`, releases Boot ROM Core 1, and tracks Boot ROM exit.
+    let mut rp_hooks = create_arm_target_hooks("rp2040");
+    assert_eq!(rp_hooks.target_kind(), "rp2040");
+    let mut mmio = MockTargetMmio {
+        core_count: 2,
+        halted: vec![true, true],
+        pcs: vec![0x1000_0200, 0x0000_00EE],
+        mmio_words: BTreeMap::from([
+            ((0, CORTEX_M_DEMCR_ADDR), CORTEX_M_DEMCR_VC_CORERESET_MASK),
+            ((1, CORTEX_M_DEMCR_ADDR), CORTEX_M_DEMCR_VC_CORERESET_MASK),
+        ]),
+        writes: Vec::new(),
+        flushes: Vec::new(),
+    };
+    rp_hooks.configure_debug_peripherals(&mut mmio);
+    assert_eq!(
+        mmio.mmio_words.get(&(0, RP2040_TIMER_DBGPAUSE_ADDR)),
+        Some(&RP2040_TIMER_DBGPAUSE_CORE0_ONLY)
+    );
+    assert_eq!(mmio.mmio_words.get(&(0, CORTEX_M_DEMCR_ADDR)), Some(&0));
+
+    assert!(rp_hooks.needs_bootrom_release_check_on_resume(0, 2));
+    rp_hooks.release_secondary_bootrom_if_halted(&mut mmio);
+    assert_eq!(
+        mmio.mmio_words.get(&(1, CORTEX_M_DHCSR_ADDR)),
+        Some(&CORTEX_M_DHCSR_DBGKEY_ENABLE),
+        "Core 1 halted in Mask Boot ROM (< 0x1000_0000) must be resumed cleanly"
+    );
+    assert!(!rp_hooks.needs_bootrom_release_check_on_resume(0, 2));
+
+    rp_hooks.observe_core_pc(1, RP2040_FLASH_BASE_ADDR + 0x100);
+    assert!(!rp_hooks.needs_bootrom_release_check_on_resume(0, 2));
+    rp_hooks.on_target_reset();
+    assert!(rp_hooks.needs_bootrom_release_check_on_resume(0, 2));
+
+    // 3. Verify `GenericCortexMTargetHooks` (e.g. `MCXN947`) does NOT touch RP2040 `TIMER.DBGPAUSE` or Boot ROM FIFO.
+    let mut generic_hooks = create_arm_target_hooks("MCXN947");
+    assert_eq!(generic_hooks.target_kind(), "generic_cortex_m");
+    assert!(!generic_hooks.needs_bootrom_release_check_on_resume(0, 2));
+    mmio.writes.clear();
+    mmio.mmio_words
+        .insert((0, CORTEX_M_DEMCR_ADDR), CORTEX_M_DEMCR_VC_CORERESET_MASK);
+    generic_hooks.configure_debug_peripherals(&mut mmio);
+    assert!(
+        !mmio
+            .writes
+            .iter()
+            .any(|&(_, addr, _)| addr == RP2040_TIMER_DBGPAUSE_ADDR),
+        "Generic Cortex-M hooks must never write RP2040 TIMER.DBGPAUSE"
+    );
+    assert_eq!(mmio.mmio_words.get(&(0, CORTEX_M_DEMCR_ADDR)), Some(&0));
+
+    // 4. Verify custom `SramCachePolicy` bounds enforcement in `HaltedSramCache`.
+    let mut custom_cache = HaltedSramCache::with_policy(SramCachePolicy {
+        sram_start: 0x2000_0000,
+        sram_end: 0x2004_2000,
+        line_bytes: 64,
+        ttl_ms: 200,
+    });
+    let mut custom_fetches = 0usize;
+    let mut sample = [0u8; 4];
+    custom_cache
+        .read_through(0x2004_2000, &mut sample, |_, b| {
+            custom_fetches += 1;
+            b.fill(0x5A);
+            Ok(())
+        })
+        .unwrap();
+    custom_cache
+        .read_through(0x2004_2000, &mut sample, |_, b| {
+            custom_fetches += 1;
+            b.fill(0x5A);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        custom_fetches, 2,
+        "Reads outside target SramCachePolicy.sram_end must bypass cache"
+    );
+}

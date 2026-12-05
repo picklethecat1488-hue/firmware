@@ -44,7 +44,7 @@ impl PlatformMulticore for MockMulticore {
         core_id: CpuId,
         stack: &'static mut MulticoreStack<SIZE>,
         entry: fn() -> !,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), platform::cli::DefStr> {
         let _ = core_id;
         let _ = stack;
         let _ = entry;
