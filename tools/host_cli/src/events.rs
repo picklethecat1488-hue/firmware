@@ -9,15 +9,17 @@ pub const ANSI_CLEAR_LINE: &str = "\x1b[2K";
 /// Structured single-line JSON event emitted by `host_cli --json-events` on stdout.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostCliEvent {
-    /// Emitted once RTT channels have been resolved and bound on the target.
+    /// Emitted once wire streams and transport have been resolved and bound on the target.
     SessionStarted {
         /// Target chip identifier (e.g. `"rp2040"` or `"MCXN947"`).
         chip: String,
-        /// Whether Up Channel 0 (`defmt`) is active.
+        /// Active physical wire transport (`"swd"`, `"uart"`, or `"ble"`).
+        transport: String,
+        /// Whether the `defmt` log stream is active.
         defmt: bool,
-        /// Whether Up Channel 1 (`cli`) is active.
+        /// Whether the target-to-host `cli` stream is active.
         cli_up: bool,
-        /// Whether Down Channel 0 (`cli`) is active.
+        /// Whether the host-to-target `cli` stream is active.
         cli_down: bool,
     },
     /// Decoded target `defmt` log frame.
@@ -101,12 +103,14 @@ impl HostCliEvent {
         let value = match self {
             Self::SessionStarted {
                 chip,
+                transport,
                 defmt,
                 cli_up,
                 cli_down,
             } => json!({
                 "event": "session_started",
                 "chip": chip,
+                "transport": transport,
                 "defmt": defmt,
                 "cli_up": cli_up,
                 "cli_down": cli_down,

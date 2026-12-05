@@ -38,19 +38,25 @@ To provide deterministic, zero-allocation structured telemetry on embedded targe
   # Decode crash logs:
   cargo host-fs --elf target/thumbv6m-none-eabi/release/cat_detector_app crash-log
   ```
-* **Console Bridge & RTT Streaming (`tools/host_cli` / `cargo host-cli`)**: Host-based interactive CLI shell interaction, Real-Time Transfer (RTT) log streaming, defmt decoding, structured NDJSON event streaming (`--json-events`), and live event tracing must be performed using `tools/host_cli`:
+* **Console Bridge & Multi-Transport Wire Protocol (`tools/host_cli` / `cargo host-cli`)**: Host-based interactive CLI shell interaction, multiplexed COBS+CRC16 wire protocol streaming (`--transport auto|swd|uart|ble`, `--streams all|defmt|cli`), `defmt` decoding, runtime MTU negotiation (`--mtu`), structured NDJSON event streaming (`--json-events`), and live event tracing must be performed using `tools/host_cli`:
   ```bash
-  # Direct RTT shell console:
+  # Direct SWD wire protocol console (`_XER_WIRE` wrapping `_SEGGER_RTT`):
   cargo host-cli --elf target/thumbv6m-none-eabi/debug/cat_detector_shell
 
-  # Attach concurrently to active host_debug non-halting RTT memory bridge (:50000):
+  # Subscribe only to `defmt` logs or negotiate a custom runtime MTU:
+  cargo host-cli --elf target/thumbv6m-none-eabi/debug/cat_detector_shell --streams defmt --mtu 512
+
+  # Attach concurrently to active host_debug non-halting memory bridge (:50000):
   cargo host-cli --gdb-bridge 127.0.0.1:50000 --elf target/thumbv6m-none-eabi/debug/cat_detector_shell
+
+  # Dump raw `_XER_WIRE` and wrapped `_SEGGER_RTT` control blocks from SRAM:
+  cargo host-cli --elf target/active_target.elf --dump-wire
 
   # Query current target firmware boot status across any binary without resetting:
   cargo host-cli boot-status --elf target/active_target.elf --json
   python tools/host.py boot-status --json
 
-  # Forward RTT defmt + CLI output to a dedicated log file instead of terminal stdout:
+  # Forward wire defmt + CLI output to a dedicated log file instead of terminal stdout:
   cargo host-cli --elf target/active_target.elf --log-file target/logs/rtt_session.log
   ```
 * **Target GDB Server, Symbol Resolver & USB Probe Status (`tools/host_debug` / `cargo host-debug`)**: Subcommand CLI (`serve`, `resolve`, `probe-status`) providing the dual-core `probe-rs` GDB RSP server (`:3333` Core 0, `:3334` Core 1), `:50000` non-halting RTT bridge, DWARF breakpoint resolution, and non-resetting USB probe availability inspection managed by `tools/host.py`:
@@ -99,19 +105,22 @@ To provide deterministic, zero-allocation structured telemetry on embedded targe
 
 ---
 
-## 4. Host-Target RTT Handshaking Protocols
+## 4. Multi-Transport Wire Protocol (`_XER_WIRE` Wrapping `_SEGGER_RTT`, UART & BLE)
 
-Because Real-Time Transfer (RTT) operates asynchronously over shared target SRAM (`_SEGGER_RTT` in `platform/src/system/rtt.rs`) read and written non-intrusively over SWD (`probe-rs` or `host_debug`'s `:50000` memory bridge), the host (`tools/host_cli`, `tools/host_debug`, and `tools/host.py`) and target firmware coordinate through **six deterministic, lock-free handshakes** rather than fragile console-prompt string matching or binary-name heuristics:
+The firmware and `tools/host_cli` communicate over a unified `0x00`-delimited **COBS + `CRC-16-CCITT`** packet-multiplexed wire protocol (`platform::wire`), driven by stream descriptors (`[[boards.<board>.streams]]` in `board/board.toml`) emitted into `.program_metadata_elf` (**0 B** target Flash). Over SWD (`probe-rs` or `host_debug`'s `:50000` memory bridge), `_XER_WIRE` (`platform/src/wire/mod.rs`) wraps `_SEGGER_RTT` Channel 0 Up (`36,864` B) and Down (`512` B) in target SRAM (`platform/src/system/rtt.rs`), while pure byte pipes (`BytePipeWireTransport` for serial UART and BLE GATT NUS) carry the exact same COBS+CRC16 packets and in-band `WireControlOp` control frames (`StatusSnapshot`, `QueryStatus`, `NegotiateMtu`, `MtuAck`, `Ping`, `PingAck`):
+
+* **Backward-Compatible External SEGGER RTT Fallback (`--no-default-features`)**: When `deferred-strings` is disabled for new-MCU bringup, `_SEGGER_RTT` Channel 0 (`"Terminal"`) remains directly usable by standalone SEGGER RTT clients: printable UTF-8 CLI lines are emitted inside COBS frames on Channel 0 Up, and raw unframed ASCII commands typed on Channel 0 Down bypass COBS framing into `CLI_RX_QUEUE`, while `0x00`-prefixed `host_cli` frames continue to decode as CRC-verified multiplexed packets on the same ring!
+* **Dynamic Runtime MTU Negotiation (`WireControlOp::NegotiateMtu` -> `MtuAck`)**: Stream payloads default to `DEFAULT_INITIAL_WIRE_MTU = 244` B (matching BLE Data Length Extension) and can be dynamically renegotiated at runtime (`16..=512` B via `--mtu <BYTES>`, and up to `4096` B for future OTA/bulk streams), transparently fragmenting larger frames via `WIRE_FLAG_MORE`.
 
 ### Overview Table
 
 | # | Handshake | Shared State / Channel | Producer -> Consumer | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| **1** | **Pre-Reset Wipe & `.data` Descriptor Verification** | `_SEGGER_RTT` header (`96 B`) + ELF `.data` | Host (`--reset`) <-> `cortex_m_rt::Reset` | Prevents latching stale pre-reset SRAM ring-buffer pointers when switching binaries or resetting |
-| **2** | **Control-Flag Sideband Word** | `_SEGGER_RTT.down_channels[0].flags` (`u32`) | Target MCU -> Host (`host_cli`) | Encodes SEGGER mode (`[1:0]`), `RTT_SHELL_IDLE_FLAG` (`[8]`), `TargetBootState` (`[10:9]`), and 16-bit idle `epoch` (`[31:16]`) in a single 32-bit SWD read |
-| **3** | **Universal Boot-Readiness (`TargetBootState`)** | `flags[10:9]` (`Reset` / `Booting` / `Ready` / `Faulted`) | All target binaries -> `BootStatusPoller` / `boot-status` CLI | Signals boot completion (or panic fault) uniformly across every firmware binary (`cat_detector_app`, `cat_detector_shell`, `carrier_board_shell`) |
-| **4** | **Interactive Shell Idle & Prompt Epoch** | `flags[8]` + `flags[31:16]` + `cli_up`/`cli_down` empty | `run_rtt_shell_loop!` -> `ShellIdlePoller` | Emits `HostCliEvent::ShellIdle { epoch }` strictly once per prompt cycle after all TX/RX ring buffers drain |
-| **5** | **SPSC Ring-Buffer Flow Control, Echo Cancellation & `CommandCompleted`** | `Up 0` (`defmt`), `Up 1` (`cli`), `Down 0` (`cli`) | Bidirectional (`host_cli` <-> `ShellController`) | Lock-free `(read, write)` ring-buffer handoff, dual-core `SIO.SPINLOCK31` + `SeqCst` (`dmb sy`) `defmt` framing, host echo cancellation, and post-`await` command completion |
+| **1** | **Pre-Reset Wipe & `.data` Descriptor Verification** | `_XER_WIRE` (`32 B`) + `_SEGGER_RTT` (`96 B`) + ELF `.data` | Host (`--reset`) <-> `cortex_m_rt::Reset` | Prevents latching stale pre-reset SRAM ring-buffer pointers when switching binaries or resetting |
+| **2** | **Control-Flag Sideband & In-Band `StatusSnapshot`** | `_SEGGER_RTT.down_channels[0].flags` + `WIRE_FLAG_CONTROL` | Target MCU -> Host (`host_cli`) | Encodes SEGGER mode (`[1:0]`), `RTT_SHELL_IDLE_FLAG` (`[8]`), `TargetBootState` (`[10:9]`), and 16-bit idle `epoch` (`[31:16]`) on SWD and in-band `StatusSnapshot` frames across UART/BLE |
+| **3** | **Universal Boot-Readiness (`TargetBootState`)** | `flags[10:9]` / `StatusSnapshot` (`Reset` / `Booting` / `Ready` / `Faulted`) | All target binaries -> `BootStatusPoller` / `boot-status` CLI | Signals boot completion (or panic fault) uniformly across every firmware binary (`cat_detector_app`, `cat_detector_shell`, `carrier_board_shell`) |
+| **4** | **Interactive Shell Idle & Prompt Epoch** | `flags[8]` + `flags[31:16]` + Up/Down pipes & reassembly empty | `run_rtt_shell_loop!` -> `ShellIdlePoller` | Emits `HostCliEvent::ShellIdle { epoch }` strictly once per prompt cycle after all TX/RX ring buffers and `WIRE_FLAG_MORE` fragments drain |
+| **5** | **Atomic COBS Frame Enqueue, Echo Cancellation & `CommandCompleted`** | `_SEGGER_RTT` Channel 0 Up/Down (`"Terminal"`) | Bidirectional (`host_cli` <-> `ShellController`) | Whole-frame atomic SPSC enqueue (`try_write_frame_atomic`), dual-core `SIO.SPINLOCK30`/`31` + `SeqCst` barriers, host echo cancellation, and post-`await` command completion |
 | **6** | **SWD Bridge Multiplexing & GDB Step-Priority Yielding** | TCP `:50000` (`m`/`M`/`X` RSP) + `gdb_priority_until_ms` | `host_debug` (`:3333`/`:3334` <-> `:50000`) | Shares one USB SWD session between dual-core GDB and `host_cli` while yielding `:50000` polls during active GDB single-stepping |
 
 ### `_SEGGER_RTT.down_channels[0].flags` Bitfield Layout (`platform/src/system/rtt.rs`)
