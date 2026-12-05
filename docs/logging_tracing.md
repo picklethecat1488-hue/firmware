@@ -7,9 +7,18 @@ To provide deterministic, zero-allocation structured telemetry on embedded targe
 
 ## Core Invariants
 
-### 1. Embedded Logging Standards
+### 1. Embedded Logging & Deferred `.elf` String Formatting (`deferred-strings`)
 * **defmt Instrumentation**: Instrument all async tasks, controller loops, state machine transitions, and application entry points using `defmt` logging macros (`defmt::info!`, `defmt::debug!`, `defmt::warn!`, `defmt::error!`) for startup, heartbeat ticks, and command processing.
-* **No Format String Allocations**: Never use standard library formatting (`format!`, `println!`) in target firmware. All logging formats must be resolved statically via `defmt` symbol tables to minimize Flash consumption and runtime execution overhead.
+* **Default `deferred-strings` Feature & Bringup Fallback**: Target crates (`platform`, `rp2040`, `peripheral`, `controller`, `board`, `cat_detector`) enable `deferred-strings` by default (`default = ["deferred-strings"]`). Under `deferred-strings`, all CLI responses, help menus, ASCII banners, error strings, and target panics are interned into the unallocated `.defmt` `0 (INFO)` section of the `.elf` file (`VMA = 0`, zero target `.rodata` bytes, zero `core::fmt` symbols in `.text`). Passing `--no-default-features` during new-architecture bringup cleanly falls back to plain UTF-8 `core::fmt::Write` CLI output and `PanicInfo::message()` SRAM crash formatting without code changes.
+* **Deferred CLI & Error Primitives (`platform::cli`)**:
+  * Use `platform::cli_writeln!(writer, "fmt ...", args...)` instead of `core::writeln!` in CLI handlers and welcome banners. On target with `deferred-strings`, this emits a `defmt::println!` frame (`frame.level().is_none()`), which `tools/host_cli` decodes directly into `HostCliEvent::CliOutput` lines without leaking into `HostCliEvent::Defmt`.
+  * Use `platform::cli::DefStr` (`platform::def_str!("...")` / `platform::def_err!("...")`) for static CLI error messages (`defmt::Str` 16-bit symbol index on target, `&'static str` on host/fallback), `platform::cli::RuntimeStr` for dynamic runtime UTF-8 slices (e.g. `fs ls`), and `platform::target_panic!("...")` (`defmt::panic!` under `deferred-strings`, `core::panic!` on host/fallback).
+  * `CrashDump::revision_hash` (`env!("GIT_HASH")`) remains stored directly in the CBOR crash header (`7–8` bytes) with zero-`fmt` filename generation via `platform::panic_handler::format_crash_filename`.
+* **AST String-Formatting Validator (`tools/validation/validate_string_formatting.py`)**: Enforced automatically by `./tools/verify.py` (`tree-sitter-rust`):
+  1. Forbids target `core::fmt` macros (`write!`, `writeln!`, `format!`, `format_args!`, `print!`, `println!`), `core::fmt::Write` imports, un-gated `impl Debug` / `Display` or `#[derive(Debug)]`, `.expect("...")`, and raw `panic!("...")`.
+  2. Forbids `defmt::Debug2Format` and `defmt::Display2Format` on target (derive or implement `defmt::Format` instead).
+  3. Forbids target `Result<T, &str>` / `Result<T, &'static str>` and raw `Err("...")` literals.
+  4. Validates compile-time string literals, `defmt-parser` format specifiers (`{=u8:02x}`, `{:#04x}`, `{=istr}`, etc.), and exact placeholder-to-argument arity across all `defmt`, `tracing`, `cli_writeln!`, `def_str!`, and `def_err!` invocations.
 
 ### 2. Consolidated Tracing Facade & Domain-Scoped Trace Modes
 * **Platform Facade**: Always use the consolidated tracing facade module `use crate::tracing;` (which re-exports `platform::tracing`).
@@ -29,19 +38,25 @@ To provide deterministic, zero-allocation structured telemetry on embedded targe
   # Decode crash logs:
   cargo host-fs --elf target/thumbv6m-none-eabi/release/cat_detector_app crash-log
   ```
-* **Console Bridge & RTT Streaming (`tools/host_cli` / `cargo host-cli`)**: Host-based interactive CLI shell interaction, Real-Time Transfer (RTT) log streaming, defmt decoding, structured NDJSON event streaming (`--json-events`), and live event tracing must be performed using `tools/host_cli`:
+* **Console Bridge & Multi-Transport Wire Protocol (`tools/host_cli` / `cargo host-cli`)**: Host-based interactive CLI shell interaction, multiplexed COBS+CRC16 wire protocol streaming (`--transport auto|swd|uart|ble`, `--streams all|defmt|cli`), `defmt` decoding, runtime MTU negotiation (`--mtu`), structured NDJSON event streaming (`--json-events`), and live event tracing must be performed using `tools/host_cli`:
   ```bash
-  # Direct RTT shell console:
+  # Direct SWD wire protocol console (`_XER_WIRE` wrapping `_SEGGER_RTT`):
   cargo host-cli --elf target/thumbv6m-none-eabi/debug/cat_detector_shell
 
-  # Attach concurrently to active host_debug non-halting RTT memory bridge (:50000):
+  # Subscribe only to `defmt` logs or negotiate a custom runtime MTU:
+  cargo host-cli --elf target/thumbv6m-none-eabi/debug/cat_detector_shell --streams defmt --mtu 512
+
+  # Attach concurrently to active host_debug non-halting memory bridge (:50000):
   cargo host-cli --gdb-bridge 127.0.0.1:50000 --elf target/thumbv6m-none-eabi/debug/cat_detector_shell
+
+  # Dump raw `_XER_WIRE` and wrapped `_SEGGER_RTT` control blocks from SRAM:
+  cargo host-cli --elf target/active_target.elf --dump-wire
 
   # Query current target firmware boot status across any binary without resetting:
   cargo host-cli boot-status --elf target/active_target.elf --json
   python tools/host.py boot-status --json
 
-  # Forward RTT defmt + CLI output to a dedicated log file instead of terminal stdout:
+  # Forward wire defmt + CLI output to a dedicated log file instead of terminal stdout:
   cargo host-cli --elf target/active_target.elf --log-file target/logs/rtt_session.log
   ```
 * **Target GDB Server, Symbol Resolver & USB Probe Status (`tools/host_debug` / `cargo host-debug`)**: Subcommand CLI (`serve`, `resolve`, `probe-status`) providing the dual-core `probe-rs` GDB RSP server (`:3333` Core 0, `:3334` Core 1), `:50000` non-halting RTT bridge, DWARF breakpoint resolution, and non-resetting USB probe availability inspection managed by `tools/host.py`:
@@ -90,19 +105,22 @@ To provide deterministic, zero-allocation structured telemetry on embedded targe
 
 ---
 
-## 4. Host-Target RTT Handshaking Protocols
+## 4. Multi-Transport Wire Protocol (`_XER_WIRE` Wrapping `_SEGGER_RTT`, UART & BLE)
 
-Because Real-Time Transfer (RTT) operates asynchronously over shared target SRAM (`_SEGGER_RTT` in `platform/src/system/rtt.rs`) read and written non-intrusively over SWD (`probe-rs` or `host_debug`'s `:50000` memory bridge), the host (`tools/host_cli`, `tools/host_debug`, and `tools/host.py`) and target firmware coordinate through **six deterministic, lock-free handshakes** rather than fragile console-prompt string matching or binary-name heuristics:
+The firmware and `tools/host_cli` communicate over a unified `0x00`-delimited **COBS + `CRC-16-CCITT`** packet-multiplexed wire protocol (`platform::wire`), driven by stream descriptors (`[[boards.<board>.streams]]` in `board/board.toml`) emitted into `.program_metadata_elf` (**0 B** target Flash). Over SWD (`probe-rs` or `host_debug`'s `:50000` memory bridge), `_XER_WIRE` (`platform/src/wire/mod.rs`) wraps `_SEGGER_RTT` Channel 0 Up (`36,864` B) and Down (`512` B) in target SRAM (`platform/src/system/rtt.rs`), while pure byte pipes (`BytePipeWireTransport` for serial UART and BLE GATT NUS) carry the exact same COBS+CRC16 packets and in-band `WireControlOp` control frames (`StatusSnapshot`, `QueryStatus`, `NegotiateMtu`, `MtuAck`, `Ping`, `PingAck`):
+
+* **Backward-Compatible External SEGGER RTT Fallback (`--no-default-features`)**: When `deferred-strings` is disabled for new-MCU bringup, `_SEGGER_RTT` Channel 0 (`"Terminal"`) remains directly usable by standalone SEGGER RTT clients: printable UTF-8 CLI lines are emitted inside COBS frames on Channel 0 Up, and raw unframed ASCII commands typed on Channel 0 Down bypass COBS framing into `CLI_RX_QUEUE`, while `0x00`-prefixed `host_cli` frames continue to decode as CRC-verified multiplexed packets on the same ring!
+* **Dynamic Runtime MTU Negotiation (`WireControlOp::NegotiateMtu` -> `MtuAck`)**: Stream payloads default to `DEFAULT_INITIAL_WIRE_MTU = 244` B (matching BLE Data Length Extension) and can be dynamically renegotiated at runtime (`16..=512` B via `--mtu <BYTES>`, and up to `4096` B for future OTA/bulk streams), transparently fragmenting larger frames via `WIRE_FLAG_MORE`.
 
 ### Overview Table
 
 | # | Handshake | Shared State / Channel | Producer -> Consumer | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| **1** | **Pre-Reset Wipe & `.data` Descriptor Verification** | `_SEGGER_RTT` header (`96 B`) + ELF `.data` | Host (`--reset`) <-> `cortex_m_rt::Reset` | Prevents latching stale pre-reset SRAM ring-buffer pointers when switching binaries or resetting |
-| **2** | **Control-Flag Sideband Word** | `_SEGGER_RTT.down_channels[0].flags` (`u32`) | Target MCU -> Host (`host_cli`) | Encodes SEGGER mode (`[1:0]`), `RTT_SHELL_IDLE_FLAG` (`[8]`), `TargetBootState` (`[10:9]`), and 16-bit idle `epoch` (`[31:16]`) in a single 32-bit SWD read |
-| **3** | **Universal Boot-Readiness (`TargetBootState`)** | `flags[10:9]` (`Reset` / `Booting` / `Ready` / `Faulted`) | All target binaries -> `BootStatusPoller` / `boot-status` CLI | Signals boot completion (or panic fault) uniformly across every firmware binary (`cat_detector_app`, `cat_detector_shell`, `carrier_board_shell`) |
-| **4** | **Interactive Shell Idle & Prompt Epoch** | `flags[8]` + `flags[31:16]` + `cli_up`/`cli_down` empty | `run_rtt_shell_loop!` -> `ShellIdlePoller` | Emits `HostCliEvent::ShellIdle { epoch }` strictly once per prompt cycle after all TX/RX ring buffers drain |
-| **5** | **SPSC Ring-Buffer Flow Control, Echo Cancellation & `CommandCompleted`** | `Up 0` (`defmt`), `Up 1` (`cli`), `Down 0` (`cli`) | Bidirectional (`host_cli` <-> `ShellController`) | Lock-free `(read, write)` ring-buffer handoff, dual-core `SIO.SPINLOCK31` + `SeqCst` (`dmb sy`) `defmt` framing, host echo cancellation, and post-`await` command completion |
+| **1** | **Pre-Reset Wipe & `.data` Descriptor Verification** | `_XER_WIRE` (`32 B`) + `_SEGGER_RTT` (`96 B`) + ELF `.data` | Host (`--reset`) <-> `cortex_m_rt::Reset` | Prevents latching stale pre-reset SRAM ring-buffer pointers when switching binaries or resetting |
+| **2** | **Control-Flag Sideband & In-Band `StatusSnapshot`** | `_SEGGER_RTT.down_channels[0].flags` + `WIRE_FLAG_CONTROL` | Target MCU -> Host (`host_cli`) | Encodes SEGGER mode (`[1:0]`), `RTT_SHELL_IDLE_FLAG` (`[8]`), `TargetBootState` (`[10:9]`), and 16-bit idle `epoch` (`[31:16]`) on SWD and in-band `StatusSnapshot` frames across UART/BLE |
+| **3** | **Universal Boot-Readiness (`TargetBootState`)** | `flags[10:9]` / `StatusSnapshot` (`Reset` / `Booting` / `Ready` / `Faulted`) | All target binaries -> `BootStatusPoller` / `boot-status` CLI | Signals boot completion (or panic fault) uniformly across every firmware binary (`cat_detector_app`, `cat_detector_shell`, `carrier_board_shell`) |
+| **4** | **Interactive Shell Idle & Prompt Epoch** | `flags[8]` + `flags[31:16]` + Up/Down pipes & reassembly empty | `run_rtt_shell_loop!` -> `ShellIdlePoller` | Emits `HostCliEvent::ShellIdle { epoch }` strictly once per prompt cycle after all TX/RX ring buffers and `WIRE_FLAG_MORE` fragments drain |
+| **5** | **Atomic COBS Frame Enqueue, Echo Cancellation & `CommandCompleted`** | `_SEGGER_RTT` Channel 0 Up/Down (`"Terminal"`) | Bidirectional (`host_cli` <-> `ShellController`) | Whole-frame atomic SPSC enqueue (`try_write_frame_atomic`), dual-core `SIO.SPINLOCK30`/`31` + `SeqCst` barriers, host echo cancellation, and post-`await` command completion |
 | **6** | **SWD Bridge Multiplexing & GDB Step-Priority Yielding** | TCP `:50000` (`m`/`M`/`X` RSP) + `gdb_priority_until_ms` | `host_debug` (`:3333`/`:3334` <-> `:50000`) | Shares one USB SWD session between dual-core GDB and `host_cli` while yielding `:50000` polls during active GDB single-stepping |
 
 ### `_SEGGER_RTT.down_channels[0].flags` Bitfield Layout (`platform/src/system/rtt.rs`)
@@ -145,7 +163,7 @@ Every firmware binary calls `platform::rtt::set_rtt_boot_state(TargetBootState::
 Interactive CLI commands (`python tools/host.py cli <cmd>` and the workstation **CLI** console) combine three coordinated signals so multi-line async hardware commands never race or truncate output:
 1. **Down-Channel Write & Echo Cancellation**: `host_cli` writes `<cmd>\n` into `down_channels[0]` (advancing `write` modulo `size`) and records the normalized `\r\n` bytes in `sent_buffer`; `cancel_echo` strips target `embedded-cli` character echo from `up_channels[1]` before `CliChunkParser` emits `HostCliEvent::CliOutput` lines (discarding `\x1b[2K` prompt redraws).
 2. **Post-`await` `CommandCompleted` Event (`defmt` Up 0)**: When a command is dispatched, `embedded-cli` clears its prompt (`\x1b[2K`) *before* `ShellController::execute_pending().await` runs. `ShellController` logs `command execution succeeded` (or `command execution failed: <err>`) over `defmt` strictly *after* the async handler finishes, which `host_cli` emits as `HostCliEvent::CommandCompleted { success, error, device_ts }`.
-3. **Post-Drain `ShellIdle` Epoch (`flags` on Down 0)**: Once `execute_pending().await` returns and `run_rtt_shell_loop!` re-parks on `RTT_SIGNAL.wait().await`, the target sets `RTT_SHELL_IDLE_FLAG` with `epoch + 1`. `ShellIdlePoller` waits until *both* `cli_up.is_empty()` and `cli_down.is_empty()` hold before emitting `HostCliEvent::ShellIdle { epoch }`, guaranteeing `DaemonRunner._collect_cli_output` has already consumed every trailing output line.
+3. **Post-Drain `ShellIdle` Epoch (`flags` on Down 0)**: Once `execute_pending().await` returns and `run_rtt_shell_loop!` re-parks on `RTT_SIGNAL.wait().await`, the target sets `RTT_SHELL_IDLE_FLAG` with `epoch + 1`. `ShellIdlePoller` waits until `cli_up.is_empty()`, `defmt.is_empty()` (for deferred `defmt::println!` CLI output), and `cli_down.is_empty()` all hold before emitting `HostCliEvent::ShellIdle { epoch }`, guaranteeing `DaemonRunner._collect_cli_output` has already consumed every trailing output line.
 
 #### 4. Dual-Core `defmt` Serialization & `:50000` GDB Step-Priority Yielding
 * **Dual-Core `defmt` Memory Barrier (`platform/src/telemetry/logger.rs`)**: On asymmetric/symmetric dual-core MCUs (e.g. RP2040 where `SIO.SPINLOCK31` lives on single-cycle IOPORT rather than the AHB-Lite SRAM bus), `RttProtocol::acquire()` and `release()` pair hardware spinlock acquisition with `core::sync::atomic::fence(Ordering::SeqCst)` (`dmb sy`) and guard crash-ring writes with `try_borrow_mut()` so concurrent Core 0 + Core 1 `PERF` span frames never interleave or panic in `up_channels[0]`.

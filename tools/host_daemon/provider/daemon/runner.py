@@ -1756,8 +1756,8 @@ class DaemonRunner:
                 str(self.elf_path),
                 "--gdb-bridge",
                 f"127.0.0.1:{bridge_port}",
-                "--channel",
-                "both",
+                "--streams",
+                "all",
                 "--json-events",
             ]
         else:
@@ -1767,8 +1767,8 @@ class DaemonRunner:
                 str(self.elf_path),
                 "--speed",
                 str(self.speed),
-                "--channel",
-                "both",
+                "--streams",
+                "all",
                 "--json-events",
             ]
             if reset_on_attach:

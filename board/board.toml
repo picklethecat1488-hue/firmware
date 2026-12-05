@@ -79,6 +79,25 @@ end = 0x001D0000
 start = 0x001D0000
 end = 0x00200000
 
+[[boards.cat_detector.streams]]
+id = 0
+name = "defmt"
+protocol_version = 1
+direction = "up"
+encoding = "defmt"
+transports = ["swd"]
+up_size = 32768
+
+[[boards.cat_detector.streams]]
+id = 1
+name = "cli"
+protocol_version = 1
+direction = "up_down"
+encoding = "utf8"
+transports = ["swd"]
+up_size = 4096
+down_size = 512
+
 [boards.carrier_board]
 chip = "MCXN947"
 board_type = "carrier_board"
@@ -136,3 +155,22 @@ end = 0x001F0000
 [boards.carrier_board.partitions.telemetry]
 start = 0x001F0000
 end = 0x00200000
+
+[[boards.carrier_board.streams]]
+id = 0
+name = "defmt"
+protocol_version = 1
+direction = "up"
+encoding = "defmt"
+transports = ["swd", "uart", "ble"]
+up_size = 20480
+
+[[boards.carrier_board.streams]]
+id = 1
+name = "cli"
+protocol_version = 1
+direction = "up_down"
+encoding = "utf8"
+transports = ["swd", "uart", "ble"]
+up_size = 4096
+down_size = 512
