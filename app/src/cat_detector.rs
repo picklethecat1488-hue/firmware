@@ -156,9 +156,12 @@ pub fn bootstrap_core1(
     board::cat_detector::boot_core1(core1);
 
     let spawner_c1 = spawner_core1();
-    spawner_c1
+    if spawner_c1
         .spawn(bootstrap_core1_task(spawner_c1, controllers))
-        .unwrap();
+        .is_err()
+    {
+        platform::target_panic!("Failed to spawn Core 1 bootstrap task");
+    }
 
     spawner_c1
 }
@@ -187,11 +190,14 @@ pub async fn bootstrap_core1_task(
     );
 
     // Spawn the Core 1 command task to process inter-core command messages (e.g. panic)
-    spawner
+    if spawner
         .spawn(platform::core_monitor::core1_command_task(
             platform::core_monitor::CORE1_COMMAND_CHANNEL.receiver(),
         ))
-        .unwrap();
+        .is_err()
+    {
+        platform::target_panic!("Failed to spawn Core 1 command task");
+    }
 
     let controllers = Core1Wrapper {
         core1: core1_controllers,
@@ -314,12 +320,12 @@ impl model::calibration::Calibration for MockSensorController {
 impl model::calibration::ApplyCalibration for MockSensorController {
     type Input = model::types::SensorReading;
     type Output = model::types::SensorReading;
-    type Error = &'static str;
+    type Error = model::calibration::CalibrationError;
 
     fn apply_calibration(&self, reading: Self::Input) -> Result<Self::Output, Self::Error> {
         match reading {
             model::types::SensorReading::Proximity(_) => Ok(reading),
-            _ => Err("Non-proximity reading cannot be calibrated"),
+            _ => Err(model::calibration::CalibrationError::NonProximityReading),
         }
     }
 }
@@ -407,7 +413,7 @@ controller::impl_shell_config! {
     fn trigger_core_panic(
         _resolver: &controller::shell_controller::ShellController<'_, Self>,
         core_id: u32,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), platform::cli::DefStr> {
         platform::core_monitor::trigger_core_panic(core_id)
     }
 }
@@ -438,9 +444,12 @@ impl FilesystemStorageConfig {
     /// Safely set the shared FLASH mutex.
     pub fn set_flash_mutex(&self, mutex: FlashMutexType) -> &'static FlashMutexType {
         if FLASH_MUTEX.set(mutex).is_err() {
-            panic!("Failed to set FLASH_MUTEX static");
+            platform::target_panic!("Failed to set FLASH_MUTEX static");
         }
-        FLASH_MUTEX.get().unwrap()
+        let Some(flash_mutex) = FLASH_MUTEX.get() else {
+            platform::target_panic!("FLASH_MUTEX not initialized");
+        };
+        flash_mutex
     }
 }
 

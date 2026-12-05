@@ -29,21 +29,77 @@ pub fn serialize_crash_dump<'a>(
     Ok(encoder.into_writer().position())
 }
 
-/// Error type for `PanicFlashAsyncAdapter`.
-#[derive(Copy, Clone)]
-pub struct PanicFlashError;
+/// Target-portable `sequential_storage::Error` classification that implements `defmt::Format`
+/// without requiring `F::Error: core::fmt::Debug` or `defmt::Debug2Format`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
+pub enum StorageErrorKind {
+    /// Underlying NOR flash driver error.
+    Storage,
+    /// Partition is full.
+    FullStorage,
+    /// Flash metadata or item CRC is corrupted.
+    Corrupted,
+    /// Provided scratch buffer exceeds supported size.
+    BufferTooBig,
+    /// Provided scratch buffer is too small for the item.
+    BufferTooSmall,
+    /// Value serialization/deserialization error.
+    Serialization,
+    /// Item exceeds maximum storable size.
+    ItemTooBig,
+    /// Unclassified storage error variant.
+    Other,
+}
 
-impl core::fmt::Debug for PanicFlashError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("PanicFlashError")
+impl StorageErrorKind {
+    /// Classify a [`sequential_storage::Error`] into a compact [`StorageErrorKind`].
+    pub fn from_error<E>(err: &sequential_storage::Error<E>) -> Self {
+        match err {
+            sequential_storage::Error::Storage { .. } => Self::Storage,
+            sequential_storage::Error::FullStorage => Self::FullStorage,
+            sequential_storage::Error::Corrupted {} => Self::Corrupted,
+            sequential_storage::Error::BufferTooBig => Self::BufferTooBig,
+            sequential_storage::Error::BufferTooSmall(_) => Self::BufferTooSmall,
+            sequential_storage::Error::SerializationError(_) => Self::Serialization,
+            sequential_storage::Error::ItemTooBig => Self::ItemTooBig,
+            _ => Self::Other,
+        }
     }
 }
 
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-impl embedded_storage::nor_flash::NorFlashError for PanicFlashError {
-    fn kind(&self) -> embedded_storage::nor_flash::NorFlashErrorKind {
-        embedded_storage::nor_flash::NorFlashErrorKind::Other
+/// Format `"crash_<idx>.cbor"` into a fixed 32-byte stack buffer without invoking `core::fmt`.
+pub fn format_crash_filename(idx: u32, out: &mut [u8; 32]) -> &str {
+    const PREFIX: &[u8] = b"crash_";
+    const SUFFIX: &[u8] = b".cbor";
+
+    out[..PREFIX.len()].copy_from_slice(PREFIX);
+    let mut pos = PREFIX.len();
+
+    if idx == 0 {
+        out[pos] = b'0';
+        pos += 1;
+    } else {
+        let mut digits = [0u8; 10];
+        let mut d_len = 0;
+        let mut rem = idx;
+        while rem > 0 {
+            digits[d_len] = b'0' + (rem % 10) as u8;
+            rem /= 10;
+            d_len += 1;
+        }
+        while d_len > 0 {
+            d_len -= 1;
+            out[pos] = digits[d_len];
+            pos += 1;
+        }
     }
+
+    out[pos..pos + SUFFIX.len()].copy_from_slice(SUFFIX);
+    pos += SUFFIX.len();
+
+    core::str::from_utf8(&out[..pos]).unwrap_or("crash_0.cbor")
 }
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]
@@ -58,7 +114,7 @@ impl<'a, const WRITE_SIZE: usize, const ERASE_SIZE: usize>
     embedded_storage_async::nor_flash::ErrorType
     for PanicFlashAsyncAdapter<'a, WRITE_SIZE, ERASE_SIZE>
 {
-    type Error = PanicFlashError;
+    type Error = embedded_storage::nor_flash::NorFlashErrorKind;
 }
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]
@@ -69,7 +125,9 @@ impl<'a, const WRITE_SIZE: usize, const ERASE_SIZE: usize>
     const READ_SIZE: usize = 1;
 
     async fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
-        self.0.read(offset, bytes).map_err(|_| PanicFlashError)
+        self.0
+            .read(offset, bytes)
+            .map_err(|_| embedded_storage::nor_flash::NorFlashErrorKind::Other)
     }
 
     fn capacity(&self) -> usize {
@@ -86,11 +144,15 @@ impl<'a, const WRITE_SIZE: usize, const ERASE_SIZE: usize>
     const ERASE_SIZE: usize = ERASE_SIZE;
 
     async fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
-        self.0.write(offset, bytes).map_err(|_| PanicFlashError)
+        self.0
+            .write(offset, bytes)
+            .map_err(|_| embedded_storage::nor_flash::NorFlashErrorKind::Other)
     }
 
     async fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
-        self.0.erase(from, to).map_err(|_| PanicFlashError)
+        self.0
+            .erase(from, to)
+            .map_err(|_| embedded_storage::nor_flash::NorFlashErrorKind::Other)
     }
 }
 
@@ -303,9 +365,9 @@ where
     };
 
     // Write the crash log
-    let mut filename = heapless::String::<32>::new();
-    let _ = core::fmt::write(&mut filename, format_args!("crash_{}.cbor", current_idx));
-    let log_key = string_to_key(filename.as_str());
+    let mut filename_buf = [0u8; 32];
+    let filename = format_crash_filename(current_idx, &mut filename_buf);
+    let log_key = string_to_key(filename);
 
     match sequential_storage::map::store_item(
         flash,
@@ -319,16 +381,13 @@ where
     {
         Ok(_) => {
             #[cfg(all(target_arch = "arm", target_os = "none"))]
-            defmt::info!(
-                "Successfully stored crash log to flash: {}",
-                filename.as_str()
-            );
+            defmt::info!("Successfully stored crash log to flash: {=str}", filename);
         }
         Err(_e) => {
             #[cfg(all(target_arch = "arm", target_os = "none"))]
             defmt::error!(
                 "Failed to store crash log to flash: {:?}",
-                defmt::Debug2Format(&_e)
+                StorageErrorKind::from_error(&_e)
             );
             return Ok(());
         }
@@ -351,7 +410,7 @@ where
         #[cfg(all(target_arch = "arm", target_os = "none"))]
         defmt::error!(
             "Failed to update crash_idx in flash: {:?}",
-            defmt::Debug2Format(&_e)
+            StorageErrorKind::from_error(&_e)
         );
     }
 
@@ -374,7 +433,7 @@ where
     }
 
     // Use shared directory manager to append if not present
-    if let Some(new_dir) = crate::directory::add_to_directory(existing_dir_str, filename.as_str()) {
+    if let Some(new_dir) = crate::directory::add_to_directory(existing_dir_str, filename) {
         // Store updated dir
         if let Err(_e) = sequential_storage::map::store_item(
             flash,
@@ -389,7 +448,7 @@ where
             #[cfg(all(target_arch = "arm", target_os = "none"))]
             defmt::error!(
                 "Failed to update .dir in flash: {:?}",
-                defmt::Debug2Format(&_e)
+                StorageErrorKind::from_error(&_e)
             );
         }
     }
@@ -481,27 +540,36 @@ pub fn handle_panic_with_sizes<
     cpu_id: CpuId,
     stack_top: u32,
 ) -> ! {
-    crate::rtt::set_rtt_boot_state(crate::rtt::TargetBootState::Faulted);
+    crate::wire::set_boot_state(crate::wire::TargetBootState::Faulted);
     let mut msg_buf = [0u8; 64];
-    struct BufferWriter<'a> {
-        buf: &'a mut [u8],
-        pos: usize,
-    }
-    impl<'a> core::fmt::Write for BufferWriter<'a> {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            let bytes = s.as_bytes();
-            let len = bytes.len().min(self.buf.len() - self.pos);
-            self.buf[self.pos..self.pos + len].copy_from_slice(&bytes[..len]);
-            self.pos += len;
-            Ok(())
+    #[cfg(not(feature = "deferred-strings"))]
+    let message_len = {
+        struct BufferWriter<'a> {
+            buf: &'a mut [u8],
+            pos: usize,
         }
-    }
-    let mut writer = BufferWriter {
-        buf: &mut msg_buf,
-        pos: 0,
+        impl<'a> core::fmt::Write for BufferWriter<'a> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let bytes = s.as_bytes();
+                let len = bytes.len().min(self.buf.len() - self.pos);
+                self.buf[self.pos..self.pos + len].copy_from_slice(&bytes[..len]);
+                self.pos += len;
+                Ok(())
+            }
+        }
+        let mut writer = BufferWriter {
+            buf: &mut msg_buf,
+            pos: 0,
+        };
+        let _ = core::fmt::write(&mut writer, format_args!("{}", info.message()));
+        writer.pos as u8
     };
-    let _ = core::fmt::write(&mut writer, format_args!("{}", info.message()));
-    let message_len = writer.pos as u8;
+    #[cfg(feature = "deferred-strings")]
+    let message_len = {
+        let _ = info;
+        let _ = &mut msg_buf;
+        0u8
+    };
 
     let idx = match cpu_id {
         CpuId::Core0 => 0,

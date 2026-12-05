@@ -10,8 +10,8 @@ pub fn {{ cmd.handler_short_name() }}<
     {{ arg.name }}: {{ arg.rust_type_sample()|safe }},
     {%- endfor %}
     writer: &mut embedded_cli::writer::Writer<'_, W, E>,
-) -> Result<(), &'static str> {
-    let subcommand = subcommand.ok_or("Missing subcommand")?;
+) -> Result<(), platform::cli::DefStr> {
+    let subcommand = subcommand.ok_or_else(|| platform::def_str!("Missing subcommand"))?;
     let _ = resolver;
     let _ = writer;
     {%- for arg in cmd.args_slice() %}
@@ -20,6 +20,6 @@ pub fn {{ cmd.handler_short_name() }}<
 
     match subcommand {
         // TODO: Implement match arms for {{ cmd.subcommand_type_path() }} variants
-        _ => Err("Not implemented"),
+        _ => platform::def_err!("Not implemented"),
     }
 }

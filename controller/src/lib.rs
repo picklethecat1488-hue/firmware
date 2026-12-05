@@ -174,7 +174,7 @@ pub trait ProximityReader:
     model::calibration::ApplyCalibration<
     Input = model::types::SensorReading,
     Output = model::types::SensorReading,
-    Error = &'static str,
+    Error = model::calibration::CalibrationError,
 >
 {
     /// Read distance in millimeters.

@@ -85,6 +85,60 @@ impl Channel {
         self.write_impl(bytes, write, available)
     }
 
+    /// Atomically enqueue `frame` in its entirety (`true`), or write `0` bytes (`false`) if the
+    /// ring buffer cannot hold the entire frame without tearing.
+    pub fn try_write_frame_atomic(&self, frame: &[u8]) -> bool {
+        if frame.is_empty() {
+            return true;
+        }
+        if frame.len() >= self.size {
+            return false;
+        }
+        if self.host_is_connected() {
+            let start = embassy_time::Instant::now();
+            loop {
+                let read = self.read.load(Ordering::Acquire);
+                let write = self.write.load(Ordering::Acquire);
+                let avail = self.contiguous_or_wrapped_free(read, write);
+                if avail >= frame.len() {
+                    let _ = self.write_impl(frame, write, avail);
+                    CONSECUTIVE_TIMEOUTS.store(0, Ordering::Relaxed);
+                    return true;
+                }
+                if start.elapsed().as_micros() > MAX_WRITE_TIMEOUT_US {
+                    let consecutive = CONSECUTIVE_TIMEOUTS.load(Ordering::Relaxed) + 1;
+                    CONSECUTIVE_TIMEOUTS.store(consecutive, Ordering::Relaxed);
+                    if consecutive > MAX_TIMEOUTS {
+                        let prev = self.flags.load(Ordering::Relaxed);
+                        self.flags.store(
+                            (prev & !MODE_MASK) | MODE_NON_BLOCKING_TRIM,
+                            Ordering::Release,
+                        );
+                        CONSECUTIVE_TIMEOUTS.store(0, Ordering::Relaxed);
+                    }
+                    return false;
+                }
+            }
+        } else {
+            let read = self.read.load(Ordering::Acquire);
+            let write = self.write.load(Ordering::Acquire);
+            let avail = self.contiguous_or_wrapped_free(read, write);
+            if avail < frame.len() {
+                return false;
+            }
+            let _ = self.write_impl(frame, write, avail);
+            true
+        }
+    }
+
+    fn contiguous_or_wrapped_free(&self, read_cursor: usize, write_cursor: usize) -> usize {
+        if read_cursor > write_cursor {
+            read_cursor - write_cursor - 1
+        } else {
+            (self.size - write_cursor) + read_cursor - 1
+        }
+    }
+
     fn nonblocking_write(&self, bytes: &[u8]) -> usize {
         let write = self.write.load(Ordering::Acquire);
         self.write_impl(bytes, write, self.size)
@@ -183,10 +237,11 @@ pub trait DefmtLogWriter: Sync + Send {
     fn flush(&self) {}
 }
 
-/// Default instance of RttLogWriter.
-pub static DEFAULT_RTT_WRITER: crate::rtt::RttLogWriter = crate::rtt::RttLogWriter;
+/// Default wire-multiplexed `defmt` writer instance.
+pub static DEFAULT_WIRE_DEFMT_WRITER: crate::wire::WireDefmtWriter = crate::wire::WireDefmtWriter;
 
-pub static mut ACTIVE_WRITER: Option<&'static dyn DefmtLogWriter> = Some(&DEFAULT_RTT_WRITER);
+pub static mut ACTIVE_WRITER: Option<&'static dyn DefmtLogWriter> =
+    Some(&DEFAULT_WIRE_DEFMT_WRITER);
 
 /// Global manager for configuring the defmt logging destination.
 pub struct DefmtLogger;
@@ -273,7 +328,8 @@ impl<W: RttWriter> RttProtocol<W> {
             unsafe {
                 critical_section::release(restore);
             }
-            panic!("defmt logger taken reentrantly");
+            // Zero-argument core::panic! avoids recursive defmt::acquire() and embeds no .rodata string.
+            core::panic!();
         }
         self.taken
             .store(true, core::sync::atomic::Ordering::Release);
@@ -312,7 +368,7 @@ impl<W: RttWriter> RttProtocol<W> {
     /// Must only be called after acquiring the logger.
     pub unsafe fn release(&self) {
         if !self.taken.load(core::sync::atomic::Ordering::Relaxed) {
-            panic!("defmt release out of context")
+            core::panic!();
         }
         let encoder: &mut defmt::Encoder = &mut *self.encoder.get();
         encoder.end_frame(|b| {

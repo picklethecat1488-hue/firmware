@@ -30,12 +30,15 @@ pub fn normalize_rtt_bridge_addr(host_or_addr: &str) -> String {
 pub use gdb::GdbClient;
 pub use metadata::{
     autodetect_project_info, discover_sibling_elf_tables, find_symbol_address,
-    read_deferred_elf_table, CompactTargetMetadata, DeferredElfTable, ProjectInfo,
+    read_deferred_elf_table, CompactTargetMetadata, DeferredElfTable, ProjectInfo, StreamInfo,
 };
 pub use platform::rtt::{
     decode_rtt_boot_state, decode_rtt_shell_flags, encode_rtt_shell_flags, encode_rtt_status_flags,
     TargetBootState, RTT_BOOT_STATE_MASK, RTT_BOOT_STATE_SHIFT, RTT_CHANNEL_MODE_MASK,
     RTT_SHELL_EPOCH_SHIFT, RTT_SHELL_IDLE_FLAG,
+};
+pub use platform::types::{
+    StreamMetadata, WireStreamDirection, WireStreamEncoding, WireTransportKind,
 };
 pub use symbolicate::{
     print_crash_dump, resolve_breakpoint_target, symbolicate_addr, SymbolicatedFrame,

@@ -62,18 +62,7 @@ impl defmt::Format for LedCommand {
     fn format(&self, fmt: defmt::Formatter) {
         match self {
             LedCommand::State(state) => {
-                let state_str = match state {
-                    SystemLedState::Off => "Off",
-                    SystemLedState::SolidGreen => "SolidGreen",
-                    SystemLedState::SolidBlue => "SolidBlue",
-                    SystemLedState::SolidYellow => "SolidYellow",
-                    SystemLedState::SolidOrange => "SolidOrange",
-                    SystemLedState::BlinksRedFourTimes => "BlinksRedFourTimes",
-                    SystemLedState::BlinksRedOncePerThirtySeconds => {
-                        "BlinksRedOncePerThirtySeconds"
-                    }
-                };
-                defmt::write!(fmt, "State({})", state_str);
+                defmt::write!(fmt, "State({})", state);
             }
             LedCommand::SetBrightness(brightness) => {
                 defmt::write!(fmt, "SetBrightness({})", brightness);
@@ -577,41 +566,42 @@ pub async fn handle_led_cli<
     subcommand: Option<LedSubcommand>,
     arg1: Option<&str>,
     writer: &mut embedded_cli::writer::Writer<'_, W, E>,
-) -> Result<(), &'static str> {
+) -> Result<(), platform::cli::DefStr> {
     use crate::LedWriter as _;
-    use core::fmt::Write as _;
     let led_ctrl = resolver.resolve_led(None)?;
-    let cmd = subcommand.ok_or(
-        "Missing LED subcommand. Expected: off, green, blue, yellow, orange, blink-four, blink-slow, brightness",
-    )?;
+    let cmd = subcommand.ok_or(platform::def_str!(
+        "Missing LED subcommand. Expected: off, green, blue, yellow, orange, blink-four, blink-slow, brightness"
+    ))?;
 
     if cmd == LedSubcommand::Brightness {
-        let brightness_str = arg1.ok_or("Missing brightness value (expected 0..100)")?;
+        let brightness_str = arg1.ok_or(platform::def_str!(
+            "Missing brightness value (expected 0..100)"
+        ))?;
         let brightness = brightness_str
             .parse::<u8>()
-            .map_err(|_| "Invalid brightness format (expected 0..100)")?;
+            .map_err(|_| platform::def_str!("Invalid brightness format (expected 0..100)"))?;
         if brightness > 100 {
-            return Err("Brightness must be between 0 and 100");
+            return Err(platform::def_str!("Brightness must be between 0 and 100"));
         }
         led_ctrl
             .set_brightness(brightness)
             .await
-            .map_err(|_| "Failed to set LED brightness")?;
-        let _ = core::writeln!(writer, "\r\nLED brightness set to {}%", brightness);
+            .map_err(|_| platform::def_str!("Failed to set LED brightness"))?;
+        platform::cli_writeln!(writer, "\r\nLED brightness set to {}%", brightness);
         return Ok(());
     }
 
     if let Some(brightness_str) = arg1 {
         let brightness = brightness_str
             .parse::<u8>()
-            .map_err(|_| "Invalid brightness format (expected 0..100)")?;
+            .map_err(|_| platform::def_str!("Invalid brightness format (expected 0..100)"))?;
         if brightness > 100 {
-            return Err("Brightness must be between 0 and 100");
+            return Err(platform::def_str!("Brightness must be between 0 and 100"));
         }
         led_ctrl
             .set_brightness(brightness)
             .await
-            .map_err(|_| "Failed to set LED brightness")?;
+            .map_err(|_| platform::def_str!("Failed to set LED brightness"))?;
     }
 
     // Correct pattern mapping matching subcommand type
@@ -629,9 +619,9 @@ pub async fn handle_led_cli<
     led_ctrl
         .set_pattern(pattern)
         .await
-        .map_err(|_| "Failed to set LED pattern")?;
+        .map_err(|_| platform::def_str!("Failed to set LED pattern"))?;
 
-    let _ = core::writeln!(writer, "\r\nLED pattern set successfully");
+    platform::cli_writeln!(writer, "\r\nLED pattern set successfully");
     Ok(())
 }
 

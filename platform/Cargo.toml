@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 model = { path = "../model" }
-embedded-cli = "0.2.1"
+embedded-cli = { version = "0.2.1", default-features = false, features = ["macros", "autocomplete", "history"] }
 embedded-io = "0.6.0"
 embassy-sync = "0.6.2"
 embassy-time = "0.4.0"
@@ -30,9 +30,11 @@ embassy-rp = { version = "0.3.0", features = ["defmt", "rp2040", "time-driver", 
 cortex-m = { version = "0.7" }
 cortex-m-rt = "0.7"
 embassy-executor = { version = "0.7.0", features = ["task-arena-size-32768", "arch-cortex-m", "executor-thread"] }
+sequential-storage = { version = "3.0.0", features = ["defmt-03"] }
 
 [target.'cfg(not(all(target_arch = "arm", target_os = "none")))'.dependencies]
 embassy-executor = { version = "0.7.0", features = ["arch-std", "executor-thread"] }
+embassy-time = { version = "0.4.0", features = ["std"] }
 
 [dev-dependencies]
 futures = "0.3"
@@ -41,7 +43,8 @@ futures = "0.3"
 code_gen = { path = "../tools/code_gen" }
 
 [features]
-default = []
+default = ["deferred-strings"]
+deferred-strings = []
 trace-perf = ["dep:tracing-defmt"]
 trace-sensors = []
 trace-sensor-spans = ["dep:tracing-defmt"]

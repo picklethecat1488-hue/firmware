@@ -10,6 +10,9 @@ extern crate self as platform;
 pub mod cli;
 
 #[doc(hidden)]
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+pub use defmt;
+#[doc(hidden)]
 pub use embedded_cli;
 #[doc(hidden)]
 pub use embedded_io;
@@ -24,9 +27,13 @@ pub mod flash;
 
 pub use flash::SharedFlashMutex;
 
-/// SWD Real-Time Transfer (RTT) logging backend.
+/// SWD Real-Time Transfer (`_SEGGER_RTT`) ring buffers wrapped by [`wire`].
 #[path = "system/rtt.rs"]
 pub mod rtt;
+
+/// Multiplexed multi-transport firmware wire protocol (`_XER_WIRE`, UART, BLE).
+#[path = "wire/mod.rs"]
+pub mod wire;
 
 #[doc(hidden)]
 #[path = "telemetry/logger.rs"]

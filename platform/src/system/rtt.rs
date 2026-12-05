@@ -1,57 +1,78 @@
-//! SWD Real-Time Transfer (RTT) logging backend for defmt.
+//! SWD Real-Time Transfer (`_SEGGER_RTT`) ring buffers wrapped by `platform::wire` (`_XER_WIRE`).
+//!
+//! Preserves a standard SEGGER RTT Channel 0 (`"Terminal"`) control block in target SRAM so
+//! external SEGGER RTT clients remain backward-compatible for interactive CLI bringup when
+//! `deferred-strings` is disabled (`--no-default-features`), while `_XER_WIRE` multiplexes
+//! `defmt`, `cli`, and control packets over Channel 0 Up and Down.
 
 #![deny(missing_docs)]
 #![allow(static_mut_refs)]
 
-use crate::defmt_logger::DefmtLogWriter;
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 use crate::defmt_logger::{RttProtocol, RttWriter};
 
-/// A log writer that outputs to the SWD RTT channel.
-pub struct RttLogWriter;
+/// Capacity in bytes of the shared SWD RTT Channel 0 Up ring buffer (`36_864` bytes = 36 KiB).
+pub const RTT_UP_BUF_SIZE: usize = 36_864;
 
-impl DefmtLogWriter for RttLogWriter {
-    fn write_all(&self, _bytes: &[u8]) {
-        #[cfg(all(target_arch = "arm", target_os = "none"))]
-        unsafe {
-            write_rtt_raw(_bytes);
-        }
-    }
-    fn flush(&self) {
-        #[cfg(all(target_arch = "arm", target_os = "none"))]
-        unsafe {
-            flush_rtt_raw();
-        }
-    }
+/// Capacity in bytes of the shared SWD RTT Channel 0 Down ring buffer (`512` bytes).
+pub const RTT_DOWN_BUF_SIZE: usize = 512;
+
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+const MODE_NON_BLOCKING_TRIM: usize = 1;
+
+/// SEGGER RTT control block header (`1` Up channel + `1` Down channel on `"Terminal"`).
+#[repr(C)]
+pub struct RttHeader {
+    /// Standard `"SEGGER RTT\0\0\0\0\0\0"` identifier string.
+    pub id: [u8; 16],
+    /// Number of target-to-host up channels (`1`).
+    pub max_up_channels: usize,
+    /// Number of host-to-target down channels (`1`).
+    pub max_down_channels: usize,
+    /// Target-to-host ring buffer channel descriptors.
+    pub up_channels: [crate::defmt_logger::Channel; 1],
+    /// Host-to-target ring buffer channel descriptors.
+    pub down_channels: [crate::defmt_logger::Channel; 1],
 }
 
-/// Helper adapter to write to RTT and expose embedded-io::Write.
-pub struct RttTxWriter;
+unsafe impl Sync for RttHeader {}
 
-impl embedded_io::ErrorType for RttTxWriter {
-    type Error = core::convert::Infallible;
-}
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+#[no_mangle]
+#[used]
+/// Standard SEGGER RTT control block wrapped in memory by [`crate::wire::_XER_WIRE`].
+pub static mut _SEGGER_RTT: RttHeader = RttHeader {
+    id: *b"SEGGER RTT\0\0\0\0\0\0",
+    max_up_channels: 1,
+    max_down_channels: 1,
+    up_channels: [crate::defmt_logger::Channel {
+        name: TERMINAL_NAME.as_ptr(),
+        buffer: unsafe { RTT_UP_BUFFER.as_mut_ptr() },
+        size: RTT_UP_BUF_SIZE,
+        write: core::sync::atomic::AtomicUsize::new(0),
+        read: core::sync::atomic::AtomicUsize::new(0),
+        flags: core::sync::atomic::AtomicUsize::new(MODE_NON_BLOCKING_TRIM),
+    }],
+    down_channels: [crate::defmt_logger::Channel {
+        name: TERMINAL_NAME.as_ptr(),
+        buffer: unsafe { RTT_DOWN_BUFFER.as_mut_ptr() },
+        size: RTT_DOWN_BUF_SIZE,
+        write: core::sync::atomic::AtomicUsize::new(0),
+        read: core::sync::atomic::AtomicUsize::new(0),
+        flags: core::sync::atomic::AtomicUsize::new(MODE_NON_BLOCKING_TRIM),
+    }],
+};
 
-impl embedded_io::Write for RttTxWriter {
-    fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        #[cfg(all(target_arch = "arm", target_os = "none"))]
-        unsafe {
-            write_rtt_cli(buf);
-        }
-        Ok(buf.len())
-    }
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+static mut RTT_UP_BUFFER: [u8; RTT_UP_BUF_SIZE] = [0u8; RTT_UP_BUF_SIZE];
 
-    fn flush(&mut self) -> Result<(), Self::Error> {
-        #[cfg(all(target_arch = "arm", target_os = "none"))]
-        unsafe {
-            flush_rtt_cli();
-        }
-        Ok(())
-    }
-}
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+static mut RTT_DOWN_BUFFER: [u8; RTT_DOWN_BUF_SIZE] = [0u8; RTT_DOWN_BUF_SIZE];
 
-/// Reads bytes from the RTT down channel.
-/// Returns the number of bytes read.
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+static TERMINAL_NAME: [u8; 9] = *b"Terminal\0";
+
+/// Reads raw bytes from `_SEGGER_RTT.down_channels[0]`.
 pub fn read_rtt(buf: &mut [u8]) -> usize {
     #[cfg(all(target_arch = "arm", target_os = "none"))]
     unsafe {
@@ -65,108 +86,15 @@ pub fn read_rtt(buf: &mut [u8]) -> usize {
 }
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]
-pub(crate) unsafe fn write_rtt_raw(bytes: &[u8]) {
-    _SEGGER_RTT.up_channels[0].write_all(bytes);
-}
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
 pub(crate) unsafe fn flush_rtt_raw() {
     _SEGGER_RTT.up_channels[0].flush();
 }
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]
-pub(crate) unsafe fn write_rtt_cli(bytes: &[u8]) {
-    _SEGGER_RTT.up_channels[1].write_all(bytes);
-}
+struct TargetDefmtSink;
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]
-pub(crate) unsafe fn flush_rtt_cli() {
-    _SEGGER_RTT.up_channels[1].flush();
-}
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-const BUF_SIZE: usize = 32768;
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-const CLI_BUF_SIZE: usize = 4096;
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-const CLI_DOWN_BUF_SIZE: usize = 256;
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-const MODE_NON_BLOCKING_TRIM: usize = 1;
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-#[repr(C)]
-struct Header {
-    id: [u8; 16],
-    max_up_channels: usize,
-    max_down_channels: usize,
-    up_channels: [crate::defmt_logger::Channel; 2],
-    down_channels: [crate::defmt_logger::Channel; 1],
-}
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-unsafe impl Sync for Header {}
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-#[no_mangle]
-#[used]
-static mut _SEGGER_RTT: Header = Header {
-    id: *b"SEGGER RTT\0\0\0\0\0\0",
-    max_up_channels: 2,
-    max_down_channels: 1,
-    up_channels: [
-        crate::defmt_logger::Channel {
-            name: NAME.as_ptr(),
-            buffer: unsafe { BUFFER.as_mut_ptr() },
-            size: BUF_SIZE,
-            write: core::sync::atomic::AtomicUsize::new(0),
-            read: core::sync::atomic::AtomicUsize::new(0),
-            flags: core::sync::atomic::AtomicUsize::new(MODE_NON_BLOCKING_TRIM),
-        },
-        crate::defmt_logger::Channel {
-            name: CLI_UP_NAME.as_ptr(),
-            buffer: unsafe { CLI_UP_BUFFER.as_mut_ptr() },
-            size: CLI_BUF_SIZE,
-            write: core::sync::atomic::AtomicUsize::new(0),
-            read: core::sync::atomic::AtomicUsize::new(0),
-            flags: core::sync::atomic::AtomicUsize::new(MODE_NON_BLOCKING_TRIM),
-        },
-    ],
-    down_channels: [crate::defmt_logger::Channel {
-        name: CLI_DOWN_NAME.as_ptr(),
-        buffer: unsafe { CLI_DOWN_BUFFER.as_mut_ptr() },
-        size: CLI_DOWN_BUF_SIZE,
-        write: core::sync::atomic::AtomicUsize::new(0),
-        read: core::sync::atomic::AtomicUsize::new(0),
-        flags: core::sync::atomic::AtomicUsize::new(MODE_NON_BLOCKING_TRIM),
-    }],
-};
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-static mut BUFFER: [u8; BUF_SIZE] = [0u8; BUF_SIZE];
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-static NAME: [u8; 6] = *b"defmt\0";
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-static mut CLI_UP_BUFFER: [u8; CLI_BUF_SIZE] = [0u8; CLI_BUF_SIZE];
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-static CLI_UP_NAME: [u8; 4] = *b"cli\0";
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-static mut CLI_DOWN_BUFFER: [u8; CLI_DOWN_BUF_SIZE] = [0u8; CLI_DOWN_BUF_SIZE];
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-static CLI_DOWN_NAME: [u8; 4] = *b"cli\0";
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-struct TargetRttWriter;
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-impl RttWriter for TargetRttWriter {
+impl RttWriter for TargetDefmtSink {
     fn write_all(&self, bytes: &[u8]) {
         unsafe {
             if let Some(writer) = crate::defmt_logger::ACTIVE_WRITER {
@@ -174,6 +102,7 @@ impl RttWriter for TargetRttWriter {
             }
         }
     }
+
     fn flush(&self) {
         unsafe {
             if let Some(writer) = crate::defmt_logger::ACTIVE_WRITER {
@@ -184,7 +113,7 @@ impl RttWriter for TargetRttWriter {
 }
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]
-static RTT_ENCODER: RttProtocol<TargetRttWriter> = RttProtocol::new(TargetRttWriter);
+static DEFMT_ENCODER: RttProtocol<TargetDefmtSink> = RttProtocol::new(TargetDefmtSink);
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 #[defmt::global_logger]
@@ -193,31 +122,20 @@ struct Logger;
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 unsafe impl defmt::Logger for Logger {
     fn acquire() {
-        RTT_ENCODER.acquire();
+        DEFMT_ENCODER.acquire();
     }
     unsafe fn write(bytes: &[u8]) {
-        RTT_ENCODER.write(bytes);
+        DEFMT_ENCODER.write(bytes);
     }
     unsafe fn flush() {
-        RTT_ENCODER.flush();
+        DEFMT_ENCODER.flush();
     }
     unsafe fn release() {
-        RTT_ENCODER.release();
+        DEFMT_ENCODER.release();
     }
 }
 
-/// Global signal to notify the CLI runloop that RTT input is available.
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-pub static RTT_SIGNAL: embassy_sync::signal::Signal<
-    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
-    (),
-> = embassy_sync::signal::Signal::new();
-
 /// Bit flag in `_SEGGER_RTT.down_channels[0].flags` asserted when the target shell loop is idle.
-///
-/// Bits `0..=1` are reserved by SEGGER RTT for channel buffer mode (`0..=2`); upper bits are
-/// ignored by SEGGER RTT readers and used for lock-free single-writer (MCU) / single-reader (host)
-/// boot and shell signaling without polling console text or guessing binary names.
 pub const RTT_SHELL_IDLE_FLAG: u32 = 1 << 8;
 
 /// Bit shift of the 2-bit [`TargetBootState`] field in `_SEGGER_RTT.down_channels[0].flags` (`bits 9..=10`).
@@ -232,7 +150,7 @@ pub const RTT_SHELL_EPOCH_SHIFT: u32 = 16;
 /// Mask preserving SEGGER RTT channel mode bits (`0..=1`).
 pub const RTT_CHANNEL_MODE_MASK: u32 = 0x3;
 
-/// Lifecycle boot status published by every target firmware binary in `_SEGGER_RTT.down_channels[0].flags`.
+/// Lifecycle boot status published by every target firmware binary.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
 #[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
@@ -310,8 +228,25 @@ pub const fn decode_rtt_shell_flags(flags: u32) -> (bool, u16) {
     (idle, epoch)
 }
 
-/// Update the RTT control block's [`TargetBootState`] while preserving channel mode, shell-idle bit, and epoch.
-pub fn set_rtt_boot_state(state: TargetBootState) {
+/// Read the current `(boot_state, shell_idle, epoch)` snapshot from `_SEGGER_RTT.down_channels[0].flags`.
+pub fn current_rtt_status() -> (TargetBootState, bool, u16) {
+    #[cfg(all(target_arch = "arm", target_os = "none"))]
+    unsafe {
+        let raw = _SEGGER_RTT.down_channels[0]
+            .flags
+            .load(core::sync::atomic::Ordering::Acquire) as u32;
+        let boot_state = decode_rtt_boot_state(raw);
+        let (idle, epoch) = decode_rtt_shell_flags(raw);
+        (boot_state, idle, epoch)
+    }
+    #[cfg(not(all(target_arch = "arm", target_os = "none")))]
+    {
+        (TargetBootState::Reset, false, 0)
+    }
+}
+
+/// Update `_SEGGER_RTT.down_channels[0].flags` [`TargetBootState`] and return `(state, idle, epoch)`.
+pub fn set_rtt_boot_state(state: TargetBootState) -> (TargetBootState, bool, u16) {
     #[cfg(all(target_arch = "arm", target_os = "none"))]
     unsafe {
         let prev = _SEGGER_RTT.down_channels[0]
@@ -328,15 +263,17 @@ pub fn set_rtt_boot_state(state: TargetBootState) {
         _SEGGER_RTT.down_channels[0]
             .flags
             .store(next_flags, core::sync::atomic::Ordering::Release);
+        (state, next_idle, prev_epoch)
     }
     #[cfg(not(all(target_arch = "arm", target_os = "none")))]
     {
-        let _ = state;
+        (state, false, 0)
     }
 }
 
-/// Update the RTT control block's shell-idle flag (and advance its epoch when transitioning to idle).
-pub fn set_rtt_shell_idle(idle: bool) {
+/// Update `_SEGGER_RTT.down_channels[0].flags` shell-idle bit (advancing `epoch` on `!was_idle -> idle`)
+/// and return `(boot_state, idle, epoch)`.
+pub fn set_rtt_shell_idle(idle: bool) -> (TargetBootState, bool, u16) {
     #[cfg(all(target_arch = "arm", target_os = "none"))]
     unsafe {
         let prev = _SEGGER_RTT.down_channels[0]
@@ -361,14 +298,20 @@ pub fn set_rtt_shell_idle(idle: bool) {
         _SEGGER_RTT.down_channels[0]
             .flags
             .store(next_flags, core::sync::atomic::Ordering::Release);
+        (next_boot, idle, next_epoch)
     }
     #[cfg(not(all(target_arch = "arm", target_os = "none")))]
     {
-        let _ = idle;
+        let boot = if idle {
+            TargetBootState::Ready
+        } else {
+            TargetBootState::Reset
+        };
+        (boot, idle, u16::from(idle))
     }
 }
 
-/// Check if the RTT down channel has unread data.
+/// Check if `_SEGGER_RTT.down_channels[0]` has unread bytes.
 pub fn rtt_has_input() -> bool {
     #[cfg(all(target_arch = "arm", target_os = "none"))]
     unsafe {
@@ -382,43 +325,4 @@ pub fn rtt_has_input() -> bool {
     }
     #[cfg(not(all(target_arch = "arm", target_os = "none")))]
     false
-}
-
-/// Helper macro to execute the RTT character receive loop,
-/// routing bytes into the embedded-cli processor, and automatically executing any
-/// pending async commands while signaling idle state via `RTT_SHELL_IDLE_FLAG`.
-#[macro_export]
-macro_rules! run_rtt_shell_loop {
-    ($cli:expr, $proc:expr, $cmd_type:ty, $prompt:expr) => {
-        #[cfg(all(target_arch = "arm", target_os = "none"))]
-        loop {
-            if !$crate::rtt::rtt_has_input() {
-                $crate::rtt::set_rtt_shell_idle(true);
-                $crate::rtt::RTT_SIGNAL.wait().await;
-            }
-            $crate::rtt::RTT_SIGNAL.reset();
-            $crate::rtt::set_rtt_shell_idle(false);
-
-            let mut rx_byte = [0u8; 1];
-            while $crate::rtt::read_rtt(&mut rx_byte) > 0 {
-                let _ = $cli.process_byte::<$cmd_type, _>(rx_byte[0], $proc);
-            }
-            if $proc.controller.has_pending_command() {
-                let mut raw_writer = $crate::rtt::RttTxWriter;
-                let mut writer = ::embedded_cli::writer::Writer::new(&mut raw_writer);
-                if let Err(err) = $proc.controller.execute_pending(&mut writer).await {
-                    let _ = $cli.set_prompt($prompt);
-                    let _ = $cli.write(|cli_writer| {
-                        use core::fmt::Write as _;
-                        let _ = core::writeln!(cli_writer, "Command failed: {}", err);
-                        Ok::<(), core::convert::Infallible>(())
-                    });
-                } else {
-                    let _ = $cli.set_prompt($prompt);
-                }
-            }
-        }
-        #[cfg(not(all(target_arch = "arm", target_os = "none")))]
-        panic!("run_rtt_shell_loop is not supported on host");
-    };
 }
