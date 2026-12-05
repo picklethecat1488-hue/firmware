@@ -32,7 +32,7 @@ board::emit_project_metadata!();
 #[embassy_executor::task]
 async fn bootstrap_task(spawner: Spawner, p: embassy_rp::Peripherals) {
     use platform::cli::TargetExpect as _;
-    platform::rtt::set_rtt_boot_state(platform::rtt::TargetBootState::Booting);
+    platform::wire::set_boot_state(platform::wire::TargetBootState::Booting);
     let mut board = app::Board::init(p).await;
     let peripherals = board.take_peripherals();
     app::BOARD
@@ -43,8 +43,10 @@ async fn bootstrap_task(spawner: Spawner, p: embassy_rp::Peripherals) {
         .target_expect(platform::def_str!("BOARD static not initialized"));
     let mut controllers = app::init_controllers(board_ref, peripherals).await;
 
-    // Route defmt logs to RTT
-    platform::defmt_logger::DefmtLogger::set_writer(&platform::defmt_logger::DEFAULT_RTT_WRITER);
+    // Route defmt logs onto the multiplexed wire protocol
+    platform::defmt_logger::DefmtLogger::set_writer(
+        &platform::defmt_logger::DEFAULT_WIRE_DEFMT_WRITER,
+    );
     defmt::info!("Booting Cat Detector App...");
 
     let fs_cfg = app::get_filesystem_config();
@@ -128,7 +130,12 @@ async fn bootstrap_task(spawner: Spawner, p: embassy_rp::Peripherals) {
 
     // Spawn tasks on Core 0
     app::spawn_core0_controllers!(spawner, controllers, fs_controller, telemetry_ctrl);
-    platform::rtt::set_rtt_boot_state(platform::rtt::TargetBootState::Ready);
+    platform::wire::set_boot_state(platform::wire::TargetBootState::Ready);
+    loop {
+        platform::wire::WIRE_RX_SIGNAL.wait().await;
+        platform::wire::WIRE_RX_SIGNAL.reset();
+        platform::wire::poll_wire_control();
+    }
 }
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]

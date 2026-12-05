@@ -241,7 +241,7 @@ mod target {
 
     /// Carrier Board 2.0 target panic handler logging via `defmt` and triggering a debug trap.
     pub fn handle_panic(info: &core::panic::PanicInfo) -> ! {
-        platform::rtt::set_rtt_boot_state(platform::rtt::TargetBootState::Faulted);
+        platform::wire::set_boot_state(platform::wire::TargetBootState::Faulted);
         #[cfg(feature = "deferred-strings")]
         {
             let _ = info;

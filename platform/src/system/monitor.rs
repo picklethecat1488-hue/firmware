@@ -286,9 +286,9 @@ unsafe fn SysTick() {
 
     CORE_MONITORS[0].check_liveness(CpuId::Core0);
 
-    // Poll RTT down channel for incoming CLI characters
-    if crate::rtt::rtt_has_input() {
-        crate::rtt::RTT_SIGNAL.signal(());
+    // Wake interactive wire shell task whenever down-channel input is queued
+    if crate::wire::wire_has_pending_rx() {
+        crate::wire::WIRE_RX_SIGNAL.signal(());
     }
 }
 

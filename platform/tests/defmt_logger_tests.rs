@@ -180,8 +180,8 @@ fn test_defmt_logger_state_manager() {
         assert!(platform::defmt_logger::ACTIVE_WRITER.is_none());
     }
 
-    // 4. Restore DEFAULT_RTT_WRITER for other tests
-    DefmtLogger::set_writer(&platform::defmt_logger::DEFAULT_RTT_WRITER);
+    // 4. Restore DEFAULT_WIRE_DEFMT_WRITER for other tests
+    DefmtLogger::set_writer(&platform::defmt_logger::DEFAULT_WIRE_DEFMT_WRITER);
     unsafe {
         assert!(platform::defmt_logger::ACTIVE_WRITER.is_some());
     }

@@ -35,17 +35,19 @@ controller::declare_active_shell_commands! {
 #[embassy_executor::task]
 async fn carrier_shell_main_task(spawner: Spawner) {
     use platform::cli::TargetExpect as _;
-    platform::rtt::set_rtt_boot_state(platform::rtt::TargetBootState::Booting);
+    platform::wire::set_boot_state(platform::wire::TargetBootState::Booting);
     // Initialize board peripherals using the unified Carrier Board 2.0 BSP configuration
     let mut board = app::Board::init().await;
 
-    // Route defmt logs and deferred CLI output to RTT
-    platform::defmt_logger::DefmtLogger::set_writer(&platform::defmt_logger::DEFAULT_RTT_WRITER);
+    // Route defmt logs and deferred CLI output onto the multiplexed wire protocol
+    platform::defmt_logger::DefmtLogger::set_writer(
+        &platform::defmt_logger::DEFAULT_WIRE_DEFMT_WRITER,
+    );
 
-    let writer = platform::rtt::RttTxWriter;
+    let writer = platform::wire::WireCliWriter;
 
     let Ok(mut cli): Result<
-        embedded_cli::cli::Cli<platform::rtt::RttTxWriter, core::convert::Infallible, _, _>,
+        embedded_cli::cli::Cli<platform::wire::WireCliWriter, core::convert::Infallible, _, _>,
         core::convert::Infallible,
     > = CliBuilder::default()
         .writer(writer)
@@ -111,8 +113,8 @@ async fn carrier_shell_main_task(spawner: Spawner) {
 
     let mut local_proc = CarrierBoardCliProcessor::new(&mut processor);
 
-    platform::rtt::set_rtt_boot_state(platform::rtt::TargetBootState::Ready);
-    platform::run_rtt_shell_loop!(&mut cli, &mut local_proc, CarrierBoardCli, "\r\nshell> ");
+    platform::wire::set_boot_state(platform::wire::TargetBootState::Ready);
+    platform::run_wire_shell_loop!(&mut cli, &mut local_proc, CarrierBoardCli, "\r\nshell> ");
 }
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]

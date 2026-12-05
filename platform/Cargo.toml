@@ -34,6 +34,7 @@ sequential-storage = { version = "3.0.0", features = ["defmt-03"] }
 
 [target.'cfg(not(all(target_arch = "arm", target_os = "none")))'.dependencies]
 embassy-executor = { version = "0.7.0", features = ["arch-std", "executor-thread"] }
+embassy-time = { version = "0.4.0", features = ["std"] }
 
 [dev-dependencies]
 futures = "0.3"
