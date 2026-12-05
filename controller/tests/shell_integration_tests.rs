@@ -230,12 +230,12 @@ impl model::calibration::Calibration for MockSensorCtrl {
 impl model::calibration::ApplyCalibration for MockSensorCtrl {
     type Input = model::types::SensorReading;
     type Output = model::types::SensorReading;
-    type Error = &'static str;
+    type Error = model::calibration::CalibrationError;
 
     fn apply_calibration(&self, reading: Self::Input) -> Result<Self::Output, Self::Error> {
         match reading {
             model::types::SensorReading::Proximity(_) => Ok(reading),
-            _ => Err("Non-proximity reading cannot be calibrated"),
+            _ => Err(model::calibration::CalibrationError::NonProximityReading),
         }
     }
 }

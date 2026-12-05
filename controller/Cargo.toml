@@ -6,10 +6,10 @@ license.workspace = true
 
 [dependencies]
 model = { path = "../model" }
-platform = { path = "../platform" }
+platform = { path = "../platform", default-features = false }
 tracing-defmt = { version = "0.1.2", optional = true }
 defmt = { version = "0.3", optional = true }
-peripheral = { path = "../peripheral" }
+peripheral = { path = "../peripheral", default-features = false }
 embassy-sync = "0.6.2"
 sequential-storage = "3.0.0"
 embedded-storage-async = "0.4.1"
@@ -17,7 +17,7 @@ heapless = "0.8.0"
 embedded-io = "0.6.0"
 minicbor = "0.20.0"
 embassy-futures = "0.1.0"
-embedded-cli = "0.2.1"
+embedded-cli = { version = "0.2.1", default-features = false, features = ["macros", "autocomplete", "history"] }
 embedded-hal = "1.0.0"
 embedded-hal-async = "1.0.0"
 embedded-storage = "0.3"
@@ -27,12 +27,13 @@ embedded-storage = "0.3"
 embassy-time = { version = "0.4.0", features = ["defmt"] }
 defmt = "0.3"
 cortex-m = { version = "0.7" }
+sequential-storage = { version = "3.0.0", features = ["defmt-03"] }
 
 [target.'cfg(not(all(target_arch = "arm", target_os = "none")))'.dependencies]
 embassy-time = { version = "0.4.0", features = ["std"] }
 
 [dev-dependencies]
-peripheral = { path = "../peripheral", features = ["mock"] }
+peripheral = { path = "../peripheral", default-features = false, features = ["mock"] }
 futures = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
@@ -47,6 +48,8 @@ rinja = "0.2"
 code_gen = { path = "../tools/code_gen" }
 
 [features]
+default = ["deferred-strings"]
+deferred-strings = ["platform/deferred-strings"]
 core1 = ["peripheral/core1"]
 motor-core = ["core1", "peripheral/motor-core"]
 sensors-core = ["core1", "peripheral/sensors-core"]

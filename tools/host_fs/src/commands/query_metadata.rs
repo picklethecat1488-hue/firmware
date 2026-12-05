@@ -78,6 +78,35 @@ fn format_partition_json(part: &PartitionInfo) -> String {
     )
 }
 
+/// Format a `StreamInfo` entry as a JSON object string.
+fn format_stream_json(stream: &tool_common::StreamInfo) -> String {
+    let transports_json: Vec<String> = stream
+        .transports
+        .iter()
+        .map(|t| format!("\"{}\"", t.as_str()))
+        .collect();
+    let up_json = match stream.up_size {
+        Some(v) => v.to_string(),
+        None => "null".to_string(),
+    };
+    let down_json = match stream.down_size {
+        Some(v) => v.to_string(),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"id\":{},\"name\":\"{}\",\"protocol_version\":{},\"direction\":\"{}\",\
+         \"encoding\":\"{}\",\"transports\":[{}],\"up_size\":{},\"down_size\":{}}}",
+        stream.id,
+        json_escape(&stream.name),
+        stream.protocol_version,
+        stream.direction.as_str(),
+        stream.encoding.as_str(),
+        transports_json.join(","),
+        up_json,
+        down_json
+    )
+}
+
 impl QueriedProgramMetadata {
     /// Serialize the entire decoded program metadata section as a single-line JSON object.
     pub fn to_json(&self) -> String {
@@ -104,6 +133,7 @@ impl QueriedProgramMetadata {
             .iter()
             .map(format_partition_json)
             .collect();
+        let streams_json: Vec<String> = self.info.streams.iter().map(format_stream_json).collect();
         format!(
             "{{\"checksum\":\"0x{:04X}\",\"chip\":\"{}\",\"board_type\":\"{}\",\
              \"program_metadata_board_type\":\"{}\",\"provisioned_board_type\":{},\
@@ -111,7 +141,7 @@ impl QueriedProgramMetadata {
              \"source\":\"{}\",\"flash_start\":{},\"flash_write_size\":{},\
              \"flash_erase_size\":{},\"stack_scan_limit\":{},\
              \"program_metadata_addr\":{},\"program_metadata_size\":{},\
-             \"partitions\":[{}]}}",
+             \"partitions\":[{}],\"streams\":[{}]}}",
             self.info.checksum,
             json_escape(&self.info.chip),
             json_escape(&self.effective_board_type),
@@ -127,7 +157,8 @@ impl QueriedProgramMetadata {
             self.info.stack_scan_limit,
             self.info.program_metadata_addr,
             self.info.program_metadata_size,
-            parts_json.join(",")
+            parts_json.join(","),
+            streams_json.join(",")
         )
     }
 
@@ -171,6 +202,29 @@ impl QueriedProgramMetadata {
                 partition_kind_name(part.kind),
                 part.address,
                 part.size
+            ));
+        }
+        for (idx, stream) in self.info.streams.iter().enumerate() {
+            let transports_str: Vec<&str> = stream.transports.iter().map(|t| t.as_str()).collect();
+            let up_str = stream
+                .up_size
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "none".to_string());
+            let down_str = stream
+                .down_size
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "none".to_string());
+            lines.push(format!(
+                "stream[{}] ({}): id={} protocol_version={} direction={} encoding={} transports={} up_size={} down_size={}",
+                idx,
+                stream.name,
+                stream.id,
+                stream.protocol_version,
+                stream.direction.as_str(),
+                stream.encoding.as_str(),
+                transports_str.join(","),
+                up_str,
+                down_str
             ));
         }
         lines.join("\n")
