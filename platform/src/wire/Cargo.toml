@@ -1,0 +1,28 @@
+[package]
+name = "wire"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+publish = false
+
+[lib]
+name = "wire"
+path = "lib.rs"
+
+[dependencies]
+critical-section = "1.1"
+embedded-io = "0.6.0"
+embassy-sync = "0.6.2"
+embassy-time = "0.4.0"
+
+[target.'cfg(all(target_arch = "arm", target_os = "none"))'.dependencies]
+defmt = "0.3"
+
+[target.'cfg(not(all(target_arch = "arm", target_os = "none")))'.dependencies]
+embassy-executor = { version = "0.7.0", features = ["arch-std", "executor-thread"] }
+embassy-time = { version = "0.4.0", features = ["std"] }
+
+[features]
+default = ["deferred-strings"]
+deferred-strings = []
+swd-rtt = []

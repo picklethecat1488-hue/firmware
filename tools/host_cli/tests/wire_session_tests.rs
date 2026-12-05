@@ -2,19 +2,19 @@
 //! `SwdWireChannelPair` (`_XER_WIRE` wrapping `_SEGGER_RTT`), `BytePipeWireTransport` (UART/BLE),
 //! and metadata-driven stream & transport validation.
 
+use ::wire::{encode_rtt_status_flags, TargetBootState};
+use ::wire::{
+    encode_wire_frame_cobs, WireByteLink, WireControlOp, WireEndpoint, DEFAULT_INITIAL_WIRE_MTU,
+    WIRE_FLAG_MORE, WIRE_STREAM_ID_CLI, WIRE_STREAM_ID_DEFMT, XER_WIRE_HEADER_VERSION,
+    XER_WIRE_MAGIC,
+};
 use host_cli::{
     inspect_swd_boot_status, parse_xer_wire_block, BleTransportConfig, BleWireTransport,
     BytePipeWireTransport, DemuxedWireItem, HostCliEvent, HostWireSession, StreamSelection,
     SwdWireChannelPair, TargetAccess, TransportSelection, UartTransportConfig, UartWireTransport,
     WireHostTransport,
 };
-use platform::rtt::{encode_rtt_status_flags, TargetBootState};
 use platform::types::{WireStreamDirection, WireStreamEncoding, WireTransportKind};
-use platform::wire::{
-    encode_wire_frame_cobs, WireByteLink, WireControlOp, WireEndpoint, DEFAULT_INITIAL_WIRE_MTU,
-    WIRE_FLAG_MORE, WIRE_STREAM_ID_CLI, WIRE_STREAM_ID_DEFMT, XER_WIRE_HEADER_VERSION,
-    XER_WIRE_MAGIC,
-};
 use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::sync::{Arc, Mutex};

@@ -46,6 +46,7 @@ target = "thumbv6m-none-eabi"
 [dependencies]
 model = { path = "../model" }
 platform = { path = "../platform", default-features = false, features = ["dual-core"] }
+wire = { path = "../platform/src/wire", default-features = false, features = ["swd-rtt"] }
 rp2040 = { path = "../platform/src/rp2040", default-features = false, features = ["dual-core", "rp2040_flash_2mb"] }
 peripheral = { path = "../peripheral", default-features = false, features = ["mock"] }
 controller = { path = "../controller", default-features = false }
@@ -86,6 +87,7 @@ futures = "0.3"
 default = ["deferred-strings"]
 deferred-strings = [
     "platform/deferred-strings",
+    "wire/deferred-strings",
     "rp2040/deferred-strings",
     "controller/deferred-strings",
     "board/deferred-strings",

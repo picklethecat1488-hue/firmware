@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 model = { path = "../model" }
+wire = { path = "src/wire", default-features = false }
 embedded-cli = { version = "0.2.1", default-features = false, features = ["macros", "autocomplete", "history"] }
 embedded-io = "0.6.0"
 embassy-sync = "0.6.2"
@@ -44,7 +45,7 @@ code_gen = { path = "../tools/code_gen" }
 
 [features]
 default = ["deferred-strings"]
-deferred-strings = []
+deferred-strings = ["wire/deferred-strings"]
 trace-perf = ["dep:tracing-defmt"]
 trace-sensors = []
 trace-sensor-spans = ["dep:tracing-defmt"]

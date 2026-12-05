@@ -1,17 +1,21 @@
-//! Isolated behavioral unit tests for `platform::wire` COBS+CRC16 framing, control messages,
-//! dynamic MTU segmentation, raw SEGGER RTT fallback (`ALLOW_RAW_CLI_FALLBACK`), and atomic ring enqueue.
+//! Isolated behavioral unit tests for the standalone `::wire` crate:
+//! - Default zero-SRAM `DummyWireEndpoint` when RTT transport is disabled/unregistered
+//! - COBS + `CRC-16-CCITT` framing across 254-byte run boundaries, CRC recovery & oversize drops
+//! - `WireControlOp` round-trips & dynamic runtime `NegotiateMtu` fragmentation
+//! - `WireEndpoint<true>` raw SEGGER RTT ASCII CLI fallback coexisting with `0x00`-framed packets
+//! - Transport-gated `swd-rtt` SPSC `Channel` wrapping, blocking bounds, and non-tearing atomic enqueue
 
-use core::sync::atomic::{AtomicUsize, Ordering};
-use platform::defmt_logger::Channel;
-use platform::rtt::TargetBootState;
-use platform::wire::{
-    crc16_ccitt_fast, decode_cobs_wire_frame, encode_control_frame_cobs, encode_wire_frame_cobs,
-    DecoderStep, WireByteLink, WireCodecError, WireControlOp, WireEndpoint, WireFrameDecoder,
-    DEFAULT_INITIAL_WIRE_MTU, MAX_TARGET_COBS_FRAME_LEN, MAX_TARGET_RAW_FRAME_LEN,
-    MAX_TARGET_WIRE_MTU, MIN_WIRE_MTU, WIRE_FLAG_MORE, WIRE_STREAM_ID_CLI, WIRE_STREAM_ID_DEFMT,
-};
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use wire::{
+    crc16_ccitt_fast, decode_cobs_wire_frame, dropped_up_frames, encode_control_frame_cobs,
+    encode_wire_frame_cobs, flush_wire_up, is_dummy_backend_active, negotiated_mtu,
+    poll_wire_control, read_wire_cli, reset_to_dummy_backend, set_boot_state, set_shell_idle,
+    wire_has_pending_rx, write_wire_stream, DecoderStep, TargetBootState, WireByteLink,
+    WireCodecError, WireControlOp, WireEndpoint, WireFrameDecoder, DEFAULT_INITIAL_WIRE_MTU,
+    DUMMY_WIRE_ENDPOINT, MAX_TARGET_COBS_FRAME_LEN, MAX_TARGET_RAW_FRAME_LEN, MAX_TARGET_WIRE_MTU,
+    MIN_WIRE_MTU, WIRE_FLAG_MORE, WIRE_STREAM_ID_CLI, WIRE_STREAM_ID_DEFMT,
+};
 
 /// Mock [`WireByteLink`] backed by in-memory TX/RX byte queues with configurable TX capacity.
 struct MockWireLink {
@@ -69,8 +73,26 @@ impl WireByteLink for MockWireLink {
 }
 
 #[test]
+fn test_default_dummy_wire_endpoint_zero_sram_and_noop_operations() {
+    reset_to_dummy_backend();
+    assert_eq!(core::mem::size_of_val(&DUMMY_WIRE_ENDPOINT), 0);
+    assert!(is_dummy_backend_active());
+
+    write_wire_stream(WIRE_STREAM_ID_DEFMT, b"dropped safely when RTT disabled");
+    flush_wire_up();
+    set_boot_state(TargetBootState::Booting);
+    set_shell_idle(true);
+    poll_wire_control();
+
+    let mut rx_buf = [0u8; 16];
+    assert!(!wire_has_pending_rx());
+    assert_eq!(read_wire_cli(&mut rx_buf), 0);
+    assert_eq!(negotiated_mtu(), DEFAULT_INITIAL_WIRE_MTU);
+    assert_eq!(dropped_up_frames(), 0);
+}
+
+#[test]
 fn test_crc16_ccitt_and_cobs_frame_round_trips_across_254_byte_blocks() {
-    // Standard CRC-16-CCITT-FALSE check value for ASCII "123456789" is 0x29B1.
     assert_eq!(crc16_ccitt_fast(b"123456789"), 0x29B1);
 
     let payloads: &[&[u8]] = &[
@@ -79,7 +101,7 @@ fn test_crc16_ccitt_and_cobs_frame_round_trips_across_254_byte_blocks() {
         b"\x00\x00\x00",
         b"xerxes wire protocol",
         &[0x11, 0x00, 0x22, 0x00, 0x33, 0x44],
-        &[0xAB; 300], // crosses the 254-byte non-zero COBS run block boundary
+        &[0xAB; 300],
     ];
 
     for &input in payloads {
@@ -87,10 +109,7 @@ fn test_crc16_ccitt_and_cobs_frame_round_trips_across_254_byte_blocks() {
         let enc_len = encode_wire_frame_cobs(WIRE_STREAM_ID_DEFMT, 0, input, false, &mut encoded)
             .expect("encode cobs frame");
         assert_eq!(encoded[enc_len - 1], 0x00);
-        assert!(
-            !encoded[..enc_len - 1].contains(&0x00),
-            "COBS frame interior must never contain 0x00"
-        );
+        assert!(!encoded[..enc_len - 1].contains(&0x00));
         let mut raw = [0u8; MAX_TARGET_RAW_FRAME_LEN];
         let (hdr, dec_payload) =
             decode_cobs_wire_frame(&encoded[..enc_len - 1], &mut raw).expect("decode cobs frame");
@@ -122,7 +141,6 @@ fn test_wire_frame_crc_recovery_and_oversize_drop() {
     assert!(!hdr.is_control());
     assert_eq!(dec_payload, &payload[..]);
 
-    // Streaming decoder recovers cleanly after a corrupted frame and after an oversized frame.
     let mut corrupted = cobs_buf[..n].to_vec();
     corrupted[2] ^= 0xFF;
 
@@ -148,7 +166,6 @@ fn test_wire_frame_crc_recovery_and_oversize_drop() {
     assert_eq!(drop_errors, 1);
     assert_eq!(dec.dropped_frames(), 1);
 
-    // Push >32 non-zero bytes followed by 0x00 to trigger OutputBufferTooSmall drop, then verify valid_cli decodes.
     for _ in 0..40 {
         let _ = dec.push_byte(0x42);
     }
@@ -228,9 +245,6 @@ fn test_wire_control_op_round_trips_and_validation() {
 
 #[test]
 fn test_wire_endpoint_raw_rtt_fallback_coexists_with_framed_host_cli_packets() {
-    // Simulates `deferred-strings` disabled (`ALLOW_RAW_CLI_FALLBACK = true`):
-    // 1. An external SEGGER RTT viewer sends unframed ASCII `"help\r\n"` on Channel 0 Down.
-    // 2. `host_cli` sends `0x00`-prefixed COBS+CRC16 `cli` and `NegotiateMtu` packets on the same pipe.
     let endpoint = WireEndpoint::<true>::new();
     let link = MockWireLink::new(4096);
 
@@ -268,7 +282,6 @@ fn test_wire_endpoint_raw_rtt_fallback_coexists_with_framed_host_cli_packets() {
     assert_eq!(endpoint.negotiated_mtu(), 380);
     assert_eq!(combined_cli, b"ver\nstat\n");
 
-    // Verify target emitted `MtuAck(380)` on the Up pipe.
     let tx = link.take_tx();
     let mut dec = WireFrameDecoder::<64, 48>::new(false);
     let mut acks = Vec::new();
@@ -288,12 +301,11 @@ fn test_wire_endpoint_raw_rtt_fallback_coexists_with_framed_host_cli_packets() {
 }
 
 #[test]
-fn test_wire_endpoint_strict_mode_dynamic_mtu_fragmentation_and_control_ops() {
+fn test_wire_endpoint_strict_mode_dynamic_mtu_fragmentation_and_drop_counting() {
     let endpoint = WireEndpoint::<false>::new();
     assert_eq!(endpoint.negotiated_mtu(), DEFAULT_INITIAL_WIRE_MTU);
     let link = MockWireLink::new(8192);
 
-    // Unframed ASCII without leading 0x00 in strict mode must NOT leak into CLI RX.
     link.push_rx(b"unframed\n");
     let mut out = [0u8; 32];
     assert_eq!(
@@ -301,7 +313,6 @@ fn test_wire_endpoint_strict_mode_dynamic_mtu_fragmentation_and_control_ops() {
         0
     );
 
-    // Clamp MTU below MIN_WIRE_MTU -> MIN_WIRE_MTU (16 B), then send a 40-byte payload (3 fragments: 16 + 16 + 8).
     let mut neg_min = [0u8; 32];
     let n_neg = encode_control_frame_cobs(
         &WireControlOp::NegotiateMtu { max_payload_len: 4 },
@@ -340,41 +351,120 @@ fn test_wire_endpoint_strict_mode_dynamic_mtu_fragmentation_and_control_ops() {
     assert_eq!(chunks[1], (true, (16u8..32u8).collect::<Vec<u8>>()));
     assert_eq!(chunks[2], (false, (32u8..40u8).collect::<Vec<u8>>()));
 
-    // Clamp above MAX_TARGET_WIRE_MTU -> MAX_TARGET_WIRE_MTU (512 B).
     assert_eq!(endpoint.set_negotiated_mtu(4096), MAX_TARGET_WIRE_MTU);
-}
 
-#[test]
-fn test_rtt_channel_try_write_frame_atomic_never_tears_frames() {
-    let mut backing = [0u8; 32];
-    let channel = Channel {
-        name: c"Terminal".as_ptr().cast(),
-        buffer: backing.as_mut_ptr(),
-        size: backing.len(),
-        write: AtomicUsize::new(0),
-        read: AtomicUsize::new(0),
-        flags: AtomicUsize::new(0),
-    };
-
-    // Capacity of a 32-byte SPSC ring with 1 sentinel slot is 31 bytes.
-    assert!(channel.try_write_frame_atomic(&[0xAA; 20]));
-    assert_eq!(channel.write.load(Ordering::Acquire), 20);
-
-    // 15-byte frame exceeds remaining 11 bytes: must return false and write ZERO bytes!
-    assert!(!channel.try_write_frame_atomic(&[0xBB; 15]));
-    assert_eq!(channel.write.load(Ordering::Acquire), 20);
-
-    // Advance consumer read pointer to 16 -> free space becomes (31 - 4) = 27 bytes across wrap-around.
-    channel.read.store(16, Ordering::Release);
-    let wrap_frame: Vec<u8> = (1u8..=20u8).collect();
-    assert!(channel.try_write_frame_atomic(&wrap_frame));
-    let w = channel.write.load(Ordering::Acquire);
-    assert_eq!(w, (20 + 20) % 32);
-
-    // Verify WireEndpoint increments dropped_up_frames when link rejects an atomic frame.
-    let endpoint = WireEndpoint::<false>::new();
     let tiny_link = MockWireLink::new(10);
     endpoint.send_stream(&tiny_link, WIRE_STREAM_ID_CLI, b"payload exceeding 10B cap");
     assert_eq!(endpoint.dropped_up_frames(), 1);
     assert!(tiny_link.take_tx().is_empty());
+}
+
+#[cfg(feature = "swd-rtt")]
+mod swd_rtt_tests {
+    use core::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
+    use wire::rtt::{
+        Channel, RttHeader, SwdRttWireBackend, XerWireControlBlock, MODE_BLOCK_IF_FULL,
+        MODE_NON_BLOCKING_TRIM,
+    };
+    use wire::{
+        is_dummy_backend_active, register_wire_backend, reset_to_dummy_backend, set_boot_state,
+        write_wire_stream, TargetBootState, WIRE_STREAM_ID_CLI, XER_WIRE_HEADER_VERSION,
+        XER_WIRE_MAGIC,
+    };
+
+    #[test]
+    fn test_rtt_channel_wrapping_blocking_and_atomic_frame_writes() {
+        let mut buf = [0u8; 16];
+        let chan = Channel {
+            name: core::ptr::null(),
+            buffer: buf.as_mut_ptr(),
+            size: 16,
+            write: AtomicUsize::new(14),
+            read: AtomicUsize::new(0),
+            flags: AtomicUsize::new(MODE_NON_BLOCKING_TRIM),
+        };
+        chan.write_all(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        assert_eq!(chan.write.load(Ordering::Relaxed), 2);
+        assert_eq!(buf[14], 0xAA);
+        assert_eq!(buf[15], 0xBB);
+        assert_eq!(buf[0], 0xCC);
+        assert_eq!(buf[1], 0xDD);
+
+        let mut block_buf = [0u8; 16];
+        let block_chan = Channel {
+            name: core::ptr::null(),
+            buffer: block_buf.as_mut_ptr(),
+            size: 16,
+            write: AtomicUsize::new(0),
+            read: AtomicUsize::new(0),
+            flags: AtomicUsize::new(MODE_BLOCK_IF_FULL),
+        };
+        assert_eq!(block_chan.blocking_write(&[0x11; 15]), 15);
+        assert_eq!(block_chan.blocking_write(&[0x22; 5]), 0);
+
+        let mut atomic_backing = [0u8; 32];
+        let atomic_chan = Channel {
+            name: c"Terminal".as_ptr().cast(),
+            buffer: atomic_backing.as_mut_ptr(),
+            size: atomic_backing.len(),
+            write: AtomicUsize::new(0),
+            read: AtomicUsize::new(0),
+            flags: AtomicUsize::new(MODE_NON_BLOCKING_TRIM),
+        };
+        assert!(atomic_chan.try_write_frame_atomic(&[0xAA; 20]));
+        assert!(!atomic_chan.try_write_frame_atomic(&[0xBB; 15]));
+        assert_eq!(atomic_chan.write.load(Ordering::Acquire), 20);
+        atomic_chan.read.store(16, Ordering::Release);
+        let wrap_frame: Vec<u8> = (1u8..=20u8).collect();
+        assert!(atomic_chan.try_write_frame_atomic(&wrap_frame));
+        assert_eq!(atomic_chan.write.load(Ordering::Acquire), (20 + 20) % 32);
+    }
+
+    #[test]
+    fn test_registering_swd_rtt_backend_replaces_dummy_and_restores_cleanly() {
+        let up_buf = Box::leak(Box::new([0u8; 256]));
+        let down_buf = Box::leak(Box::new([0u8; 64]));
+        let rtt_hdr = Box::leak(Box::new(RttHeader {
+            id: *b"SEGGER RTT\0\0\0\0\0\0",
+            max_up_channels: 1,
+            max_down_channels: 1,
+            up_channels: [Channel {
+                name: c"Terminal".as_ptr().cast(),
+                buffer: up_buf.as_mut_ptr(),
+                size: up_buf.len(),
+                write: AtomicUsize::new(0),
+                read: AtomicUsize::new(0),
+                flags: AtomicUsize::new(MODE_NON_BLOCKING_TRIM),
+            }],
+            down_channels: [Channel {
+                name: c"Terminal".as_ptr().cast(),
+                buffer: down_buf.as_mut_ptr(),
+                size: down_buf.len(),
+                write: AtomicUsize::new(0),
+                read: AtomicUsize::new(0),
+                flags: AtomicUsize::new(MODE_NON_BLOCKING_TRIM),
+            }],
+        }));
+        let rtt_ptr: *mut RttHeader = rtt_hdr;
+        let wire_blk = Box::leak(Box::new(XerWireControlBlock {
+            magic: XER_WIRE_MAGIC,
+            header_version: XER_WIRE_HEADER_VERSION,
+            negotiated_mtu: AtomicU16::new(244),
+            dropped_up_frames: AtomicU32::new(0),
+            rtt_header: rtt_ptr,
+            up_channel: unsafe { core::ptr::addr_of_mut!((*rtt_ptr).up_channels[0]) },
+            down_channel: unsafe { core::ptr::addr_of_mut!((*rtt_ptr).down_channels[0]) },
+        }));
+        let backend: &'static SwdRttWireBackend<false> =
+            Box::leak(Box::new(SwdRttWireBackend::new(wire_blk)));
+
+        register_wire_backend(backend);
+        assert!(!is_dummy_backend_active());
+        set_boot_state(TargetBootState::Ready);
+        write_wire_stream(WIRE_STREAM_ID_CLI, b"hello");
+        assert!(rtt_hdr.up_channels[0].has_data());
+
+        reset_to_dummy_backend();
+        assert!(is_dummy_backend_active());
+    }
 }

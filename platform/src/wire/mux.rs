@@ -2,14 +2,13 @@
 
 #![allow(static_mut_refs)]
 
-use crate::defmt_logger::DefmtLogWriter;
-use crate::rtt::TargetBootState;
-use crate::wire::codec::{
+use crate::codec::{
     encode_control_frame_cobs, encode_wire_frame_cobs, DecoderStep, WireControlOp,
     WireFrameDecoder, DEFAULT_INITIAL_WIRE_MTU, MAX_TARGET_COBS_FRAME_LEN,
     MAX_TARGET_RAW_FRAME_LEN, MAX_TARGET_WIRE_MTU, MIN_WIRE_MTU, WIRE_FLAG_MORE,
-    WIRE_STREAM_ID_CLI, WIRE_STREAM_ID_DEFMT,
+    WIRE_STREAM_ID_CLI,
 };
+use crate::status::TargetBootState;
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
 /// Capacity of the decoded target CLI RX byte ring (`512` bytes).
@@ -326,19 +325,6 @@ impl<const ALLOW_RAW_CLI_FALLBACK: bool> WireEndpoint<ALLOW_RAW_CLI_FALLBACK> {
     }
 }
 
-/// [`DefmtLogWriter`] adapter multiplexing completed `defmt` frames onto [`WIRE_STREAM_ID_DEFMT`].
-pub struct WireDefmtWriter;
-
-impl DefmtLogWriter for WireDefmtWriter {
-    fn write_all(&self, bytes: &[u8]) {
-        crate::wire::write_wire_stream(WIRE_STREAM_ID_DEFMT, bytes);
-    }
-
-    fn flush(&self) {
-        crate::wire::flush_wire_up();
-    }
-}
-
 /// `embedded_io::Write` adapter multiplexing interactive CLI output onto [`WIRE_STREAM_ID_CLI`].
 #[derive(Copy, Clone, Default)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
@@ -350,12 +336,12 @@ impl embedded_io::ErrorType for WireCliWriter {
 
 impl embedded_io::Write for WireCliWriter {
     fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        crate::wire::write_wire_stream(WIRE_STREAM_ID_CLI, buf);
+        crate::write_wire_stream(WIRE_STREAM_ID_CLI, buf);
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> Result<(), Self::Error> {
-        crate::wire::flush_wire_up();
+        crate::flush_wire_up();
         Ok(())
     }
 }

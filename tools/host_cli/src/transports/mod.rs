@@ -15,7 +15,7 @@ pub use uart::{UartTransportConfig, UartWireTransport, DEFAULT_WIRE_UART_BAUD};
 use platform::types::WireTransportKind;
 use std::io::{Read, Write};
 
-/// Transport-independent host link abstraction consumed by [`crate::wire::HostWireSession`].
+/// Transport-independent host link abstraction consumed by [`crate::session::HostWireSession`].
 pub trait WireHostTransport {
     /// Physical transport kind (`Swd`, `Uart`, `Ble`).
     fn kind(&self) -> WireTransportKind;

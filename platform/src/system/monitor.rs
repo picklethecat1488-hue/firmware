@@ -286,9 +286,9 @@ unsafe fn SysTick() {
 
     CORE_MONITORS[0].check_liveness(CpuId::Core0);
 
-    // Wake interactive wire shell task whenever down-channel input is queued
-    if crate::wire::wire_has_pending_rx() {
-        crate::wire::WIRE_RX_SIGNAL.signal(());
+    // Wake interactive wire shell or control loop whenever down-channel input is queued
+    if ::wire::wire_has_pending_rx() {
+        ::wire::WIRE_RX_SIGNAL.signal(());
     }
 }
 

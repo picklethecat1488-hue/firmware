@@ -540,7 +540,7 @@ pub fn handle_panic_with_sizes<
     cpu_id: CpuId,
     stack_top: u32,
 ) -> ! {
-    crate::wire::set_boot_state(crate::wire::TargetBootState::Faulted);
+    ::wire::set_boot_state(::wire::TargetBootState::Faulted);
     let mut msg_buf = [0u8; 64];
     #[cfg(not(feature = "deferred-strings"))]
     let message_len = {

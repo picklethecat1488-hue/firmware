@@ -205,6 +205,9 @@ pub struct GeneratedBoardTemplate {
     pub constants: Vec<BoardConstant>,
     pub bus_assigned_pins: Vec<u32>,
     pub streams_expr: String,
+    pub swd_enabled: bool,
+    pub uart_enabled: bool,
+    pub ble_enabled: bool,
 }
 
 impl GeneratedBoardTemplate {
@@ -771,7 +774,10 @@ pub fn generate_board_definitions(toml_content: &str, board_name: &str) -> Strin
         doc: "Canonical MotorConfig model instance configured from board.toml.".to_string(),
     });
 
-    // Stream descriptors & SWD pipe buffer sizing
+    // Stream descriptors & transport-gated SWD pipe buffer sizing
+    let mut swd_enabled = false;
+    let mut uart_enabled = false;
+    let mut ble_enabled = false;
     let mut swd_up_sum: usize = 0;
     let mut swd_down_sum: usize = 0;
     let mut stream_items: Vec<String> = Vec::with_capacity(board_config.streams.len());
@@ -800,10 +806,17 @@ pub fn generate_board_definitions(toml_content: &str, board_name: &str) -> Strin
             match t.as_str() {
                 "swd" => {
                     supports_swd = true;
+                    swd_enabled = true;
                     transport_variants.push("platform::types::WireTransportKind::Swd");
                 }
-                "uart" => transport_variants.push("platform::types::WireTransportKind::Uart"),
-                "ble" => transport_variants.push("platform::types::WireTransportKind::Ble"),
+                "uart" => {
+                    uart_enabled = true;
+                    transport_variants.push("platform::types::WireTransportKind::Uart");
+                }
+                "ble" => {
+                    ble_enabled = true;
+                    transport_variants.push("platform::types::WireTransportKind::Ble");
+                }
                 other => panic!(
                     "Invalid stream transport '{}' on stream '{}' in board '{}'; expected 'swd', 'uart', or 'ble'",
                     other, stream.name, board_name
@@ -849,19 +862,49 @@ pub fn generate_board_definitions(toml_content: &str, board_name: &str) -> Strin
         ));
     }
 
-    let resolved_swd_up = if swd_up_sum > 0 { swd_up_sum } else { 16_384 };
-    let resolved_swd_down = if swd_down_sum > 0 { swd_down_sum } else { 512 };
+    let resolved_swd_up = if !swd_enabled {
+        0
+    } else if swd_up_sum > 0 {
+        swd_up_sum
+    } else {
+        16_384
+    };
+    let resolved_swd_down = if !swd_enabled {
+        0
+    } else if swd_down_sum > 0 {
+        swd_down_sum
+    } else {
+        512
+    };
+    constants.push(BoardConstant {
+        name: "WIRE_TRANSPORT_SWD_ENABLED".to_string(),
+        const_type: "bool".to_string(),
+        val_str: swd_enabled.to_string(),
+        doc: "Whether any stream in `board.toml` enables the SWD RTT wire transport.".to_string(),
+    });
+    constants.push(BoardConstant {
+        name: "WIRE_TRANSPORT_UART_ENABLED".to_string(),
+        const_type: "bool".to_string(),
+        val_str: uart_enabled.to_string(),
+        doc: "Whether any stream in `board.toml` enables the UART wire transport.".to_string(),
+    });
+    constants.push(BoardConstant {
+        name: "WIRE_TRANSPORT_BLE_ENABLED".to_string(),
+        const_type: "bool".to_string(),
+        val_str: ble_enabled.to_string(),
+        doc: "Whether any stream in `board.toml` enables the BLE wire transport.".to_string(),
+    });
     constants.push(BoardConstant {
         name: "WIRE_SWD_UP_SIZE".to_string(),
         const_type: "usize".to_string(),
         val_str: resolved_swd_up.to_string(),
-        doc: "Total target-to-host SWD wire / RTT up-channel ring capacity in bytes.".to_string(),
+        doc: "Total target-to-host SWD wire / RTT up-channel ring capacity in bytes (`0` when SWD disabled).".to_string(),
     });
     constants.push(BoardConstant {
         name: "WIRE_SWD_DOWN_SIZE".to_string(),
         const_type: "usize".to_string(),
         val_str: resolved_swd_down.to_string(),
-        doc: "Total host-to-target SWD wire / RTT down-channel ring capacity in bytes.".to_string(),
+        doc: "Total host-to-target SWD wire / RTT down-channel ring capacity in bytes (`0` when SWD disabled).".to_string(),
     });
 
     constants.sort_by(|a, b| a.name.cmp(&b.name));
@@ -877,6 +920,9 @@ pub fn generate_board_definitions(toml_content: &str, board_name: &str) -> Strin
         constants,
         bus_assigned_pins,
         streams_expr,
+        swd_enabled,
+        uart_enabled,
+        ble_enabled,
     };
 
     template.render().expect("Failed to render board template")

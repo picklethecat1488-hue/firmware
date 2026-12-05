@@ -2,10 +2,10 @@
 
 use crate::events::TargetBootStatusReport;
 use crate::transports::WireHostTransport;
-use platform::types::WireTransportKind;
-use platform::wire::{
+use ::wire::{
     XER_WIRE_HEADER_VERSION, XER_WIRE_MAGIC, XER_WIRE_SYMBOL_NAME, XER_WIRE_TARGET_BYTES,
 };
+use platform::types::WireTransportKind;
 use probe_rs::probe::list::Lister;
 use probe_rs::MemoryInterface as _;
 use std::path::Path;

@@ -4,7 +4,7 @@
 //! so SWD (`_XER_WIRE` wrapping `_SEGGER_RTT`), high-speed UART, and BLE GATT transports speak
 //! the exact same self-synchronizing wire framing.
 
-use crate::rtt::TargetBootState;
+use crate::status::TargetBootState;
 
 /// Canonical stream identifier for `defmt` structured logs and deferred `cli_writeln!` frames.
 pub const WIRE_STREAM_ID_DEFMT: u8 = 0;

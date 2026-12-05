@@ -12,14 +12,14 @@ use crate::transports::{
     SwdWireChannelPair, TargetAccess, UartTransportConfig, UartWireTransport, WireHostTransport,
     RTT_RESET_WIPE_BYTES, XER_WIRE_RESET_WIPE_BYTES,
 };
-use defmt_decoder::Table;
-use platform::rtt::encode_rtt_status_flags;
-use platform::types::{WireStreamDirection, WireTransportKind};
-use platform::wire::{
+use ::wire::encode_rtt_status_flags;
+use ::wire::{
     encode_control_frame_cobs, encode_wire_frame_cobs, DecoderStep, WireControlOp,
     WireFrameDecoder, DEFAULT_INITIAL_WIRE_MTU, MIN_WIRE_MTU, WIRE_FLAG_MORE, WIRE_STREAM_ID_CLI,
     WIRE_STREAM_ID_DEFMT, XER_WIRE_SYMBOL_NAME,
 };
+use defmt_decoder::Table;
+use platform::types::{WireStreamDirection, WireTransportKind};
 use probe_rs::probe::list::Lister;
 use probe_rs::MemoryInterface as _;
 use std::collections::{HashMap, VecDeque};
