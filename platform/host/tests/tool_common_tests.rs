@@ -14,6 +14,29 @@ fn test_autodetect_project_info() {
     let elf_meta_bin_path = temp_dir.join("project_metadata_elf.bin");
     let bin_path = temp_dir.join("dummy_bin");
 
+    const RP_STREAMS: &[platform::types::StreamMetadata<'static>] = &[
+        platform::types::StreamMetadata {
+            id: 0,
+            name: "defmt",
+            protocol_version: 1,
+            direction: platform::types::WireStreamDirection::Up,
+            encoding: platform::types::WireStreamEncoding::Defmt,
+            transports: &[platform::types::WireTransportKind::Swd],
+            up_size: Some(32768),
+            down_size: None,
+        },
+        platform::types::StreamMetadata {
+            id: 1,
+            name: "cli",
+            protocol_version: 1,
+            direction: platform::types::WireStreamDirection::UpDown,
+            encoding: platform::types::WireStreamEncoding::Utf8,
+            transports: &[platform::types::WireTransportKind::Swd],
+            up_size: Some(4096),
+            down_size: Some(512),
+        },
+    ];
+
     let (writer, elf_writer) = platform::types::ProjectMetadata::serialize_pair(
         "rp2040",
         "rp2040_flash_2mb",
@@ -30,6 +53,7 @@ fn test_autodetect_project_info() {
         192 * 1024,
         0x101B0000,
         64 * 1024,
+        RP_STREAMS,
     );
     let (release_writer, _) = platform::types::ProjectMetadata::serialize_pair(
         "rp2040",
@@ -47,6 +71,7 @@ fn test_autodetect_project_info() {
         192 * 1024,
         0x101B0000,
         64 * 1024,
+        RP_STREAMS,
     );
     let (perf_writer, _) = platform::types::ProjectMetadata::serialize_pair(
         "rp2040",
@@ -64,10 +89,11 @@ fn test_autodetect_project_info() {
         192 * 1024,
         0x101B0000,
         64 * 1024,
+        RP_STREAMS,
     );
     let len = writer.len;
     fs::write(&meta_bin_path, &writer.buf[..len]).unwrap();
-    fs::write(&elf_meta_bin_path, &elf_writer.buf[..elf_writer.len]).unwrap();
+    fs::write(&elf_meta_bin_path, &elf_writer).unwrap();
 
     let status = Command::new("rustc")
         .arg(&fixture_rs)
@@ -143,11 +169,89 @@ fn test_autodetect_project_info() {
             64 * 1024,
             0x001E_0000,
             32 * 1024,
+            &[platform::types::StreamMetadata {
+                id: 0,
+                name: "defmt",
+                protocol_version: 1,
+                direction: platform::types::WireStreamDirection::Up,
+                encoding: platform::types::WireStreamEncoding::Defmt,
+                transports: &[
+                    platform::types::WireTransportKind::Swd,
+                    platform::types::WireTransportKind::Uart,
+                    platform::types::WireTransportKind::Ble,
+                ],
+                up_size: Some(20480),
+                down_size: None,
+            }],
         );
-    let other_chip_tbl = tool_common::DeferredElfTable::decode_bytes(
-        &other_chip_elf_writer.buf[..other_chip_elf_writer.len],
-    )
-    .unwrap();
+    let other_chip_tbl =
+        tool_common::DeferredElfTable::decode_bytes(&other_chip_elf_writer).unwrap();
+    assert_eq!(other_chip_tbl.streams.len(), 1);
+
+    // Verify large multi-stream metadata (> 1 KB, > 24 streams) serializes and decodes with zero hardcoded cap.
+    let many_streams: Vec<platform::types::StreamMetadata<'_>> = (0u8..30u8)
+        .map(|id| platform::types::StreamMetadata {
+            id,
+            name: "diagnostic_bulk_telemetry_stream_channel",
+            protocol_version: 1,
+            direction: platform::types::WireStreamDirection::UpDown,
+            encoding: platform::types::WireStreamEncoding::Utf8,
+            transports: &[
+                platform::types::WireTransportKind::Swd,
+                platform::types::WireTransportKind::Uart,
+                platform::types::WireTransportKind::Ble,
+            ],
+            up_size: Some(65536),
+            down_size: Some(4096),
+        })
+        .collect();
+    let (large_compact, large_elf_bytes) = platform::types::ProjectMetadata::serialize_pair(
+        "MCXN947",
+        "carrier_board",
+        "carrier_board_shell",
+        true,
+        platform::types::FirmwareTraceMode::Perf,
+        128,
+        8192,
+        2048,
+        0,
+        0x001E_8000,
+        32 * 1024,
+        0x001F_0000,
+        64 * 1024,
+        0x001E_0000,
+        32 * 1024,
+        &many_streams,
+    );
+    assert!(
+        large_elf_bytes.len() > 1500,
+        "Expected large ELF metadata > 1500 B, got {}",
+        large_elf_bytes.len()
+    );
+    assert!(large_compact.len <= 12);
+    let decoded_large = tool_common::DeferredElfTable::decode_bytes(&large_elf_bytes).unwrap();
+    assert_eq!(decoded_large.streams.len(), 30);
+    assert_eq!(
+        decoded_large.streams[29].name,
+        "diagnostic_bulk_telemetry_stream_channel"
+    );
+    assert_eq!(
+        other_chip_tbl.streams[0].transports,
+        vec![
+            platform::types::WireTransportKind::Swd,
+            platform::types::WireTransportKind::Uart,
+            platform::types::WireTransportKind::Ble,
+        ]
+    );
+    assert_eq!(info.streams.len(), 2);
+    assert!(info.supports_transport(platform::types::WireTransportKind::Swd));
+    assert!(!info.supports_transport(platform::types::WireTransportKind::Ble));
+    assert_eq!(
+        info.stream_by_name("cli").unwrap().direction,
+        platform::types::WireStreamDirection::UpDown
+    );
+    assert_eq!(info.stream_by_name("cli").unwrap().down_size, Some(512));
+    assert_eq!(info.stream_by_name("defmt").unwrap().down_size, None);
     assert!(
         info.decode_target_bytes(
             &other_chip_writer.buf[..other_chip_writer.len],
@@ -199,4 +303,89 @@ fn test_autodetect_project_info() {
     assert!(in_use_json.contains("\"availability\":\"in_use\""));
     assert!(in_use_json.contains("\"in_use\":true"));
     assert!(in_use_json.contains("\"retryable\":true"));
+}
+
+#[test]
+fn test_target_elf_defers_strings_to_defmt_section() {
+    use object::{Object, ObjectSection, ObjectSymbol};
+
+    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("Failed to locate workspace root");
+
+    let shell_elf = workspace_root.join("target/thumbv6m-none-eabi/debug/cat_detector_shell");
+    if !shell_elf.exists() {
+        let status = Command::new("cargo")
+            .current_dir(workspace_root)
+            .args([
+                "build",
+                "-p",
+                "cat_detector",
+                "--bin",
+                "cat_detector_shell",
+                "--target",
+                "thumbv6m-none-eabi",
+            ])
+            .status()
+            .expect("Failed to invoke cargo build for cat_detector_shell");
+        assert!(status.success(), "Target cat_detector_shell build failed");
+    }
+
+    let elf_bytes = fs::read(&shell_elf).expect("Failed to read cat_detector_shell ELF");
+    let obj = object::File::parse(&*elf_bytes).expect("Failed to parse cat_detector_shell ELF");
+
+    // 1. Verify `.defmt` section exists at VMA 0 (unallocated INFO section in .elf only)
+    let defmt_sec = obj
+        .section_by_name(".defmt")
+        .expect("Expected .defmt section in target ELF");
+    assert_eq!(
+        defmt_sec.address(),
+        0,
+        ".defmt section must have VMA 0 so it consumes zero target Flash/SRAM"
+    );
+    assert!(defmt_sec.size() > 0, ".defmt section must be non-empty");
+
+    let table = defmt_decoder::Table::parse(&elf_bytes)
+        .expect("Failed to parse defmt table")
+        .expect("Expected defmt symbol table in cat_detector_shell ELF");
+    assert!(
+        !table.is_empty(),
+        "Expected interned deferred strings in .defmt symbol table"
+    );
+
+    // 2. Verify `.rodata` omits deferred welcome banners, help menus, and CLI error messages
+    let rodata_bytes = obj
+        .section_by_name(".rodata")
+        .map(|s| s.data().unwrap_or(&[]))
+        .unwrap_or(&[]);
+    let rodata_lossy = String::from_utf8_lossy(rodata_bytes);
+
+    for deferred_needle in [
+        "_,,,---,,_",
+        "Type 'help' to print usage.",
+        "Battery management (status, test-alert)",
+        "Direct thermal reading (ThermalController)",
+        "Formatting successful! Telemetry cleared.",
+    ] {
+        assert!(
+            !rodata_lossy.contains(deferred_needle),
+            "Expected '{deferred_needle}' to be deferred into .defmt rather than target .rodata"
+        );
+    }
+
+    // 3. Verify SWD-enabled board ELF exports both `_SEGGER_RTT` and `_XER_WIRE` in target SRAM
+    for required_sym in ["_SEGGER_RTT", "_XER_WIRE"] {
+        let sym_addr = obj
+            .symbols()
+            .find(|sym| sym.name() == Ok(required_sym))
+            .map(|sym| sym.address())
+            .unwrap_or_else(|| {
+                panic!("Expected symbol '{required_sym}' in SWD-enabled cat_detector_shell ELF")
+            });
+        assert!(
+            sym_addr >= 0x2000_0000,
+            "Expected '{required_sym}' in target SRAM (>= 0x2000_0000), got {sym_addr:#x}"
+        );
+    }
 }

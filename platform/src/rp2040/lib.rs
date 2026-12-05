@@ -19,7 +19,7 @@ pub trait PlatformMulticore {
         core_id: CpuId,
         stack: &'static mut MulticoreStack<SIZE>,
         entry: fn() -> !,
-    ) -> Result<(), &'static str>;
+    ) -> Result<(), platform::cli::DefStr>;
 
     /// Initialize the executor for the specified core.
     ///
@@ -56,7 +56,7 @@ pub trait PlatformI2cRecovery {
     ///
     /// # Safety
     /// This function steals the pins and therefore must only be called when the I2C peripheral is disabled.
-    unsafe fn recover_i2c_bus(&self) -> Result<(), &'static str>;
+    unsafe fn recover_i2c_bus(&self) -> Result<(), platform::cli::DefStr>;
 }
 
 /// Trait for sharing I2C access safely across tasks and cores.
@@ -97,7 +97,7 @@ impl PlatformMulticore for Rp2040Multicore {
         match cpuid_val {
             0 => CpuId::Core0,
             1 => CpuId::Core1,
-            _ => panic!("Unknown CPU ID"),
+            _ => defmt::panic!("Unknown CPU ID"),
         }
     }
 
@@ -106,7 +106,7 @@ impl PlatformMulticore for Rp2040Multicore {
         core_id: CpuId,
         _stack: &'static mut MulticoreStack<SIZE>,
         _entry: fn() -> !,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), platform::cli::DefStr> {
         match core_id {
             #[cfg(feature = "dual-core")]
             CpuId::Core1 => {
@@ -118,7 +118,7 @@ impl PlatformMulticore for Rp2040Multicore {
                 embassy_rp::multicore::spawn_core1(core1, embassy_stack, _entry);
                 Ok(())
             }
-            _ => Err("Invalid target core for spawn"),
+            _ => platform::def_err!("Invalid target core for spawn"),
         }
     }
 
@@ -247,7 +247,7 @@ pub struct Rp2040I2cRecovery {
 }
 
 impl PlatformI2cRecovery for Rp2040I2cRecovery {
-    unsafe fn recover_i2c_bus(&self) -> Result<(), &'static str> {
+    unsafe fn recover_i2c_bus(&self) -> Result<(), platform::cli::DefStr> {
         #[cfg(all(target_arch = "arm", target_os = "none"))]
         {
             use embassy_rp::gpio::{Flex, Pull};

@@ -4,30 +4,42 @@
 #![no_main]
 
 use {{ name_snake }}::*;
+use controller::shell_controller::ShellController;
+use embedded_cli::cli::CliBuilder;
 
-#[embassy_executor::main]
-async fn main(spawner: embassy_executor::Spawner) {
-    let (_board, board_peripherals) = BoardType::init();
+board::emit_project_metadata!();
 
-    static mut CONTROLLERS: core::mem::MaybeUninit<Controllers> = core::mem::MaybeUninit::uninit();
-    let controllers = unsafe {
-        CONTROLLERS.write(Controllers::default())
-    };
-
-    static mut PERIPHERALS: core::mem::MaybeUninit<BoardPeripheralsType> = core::mem::MaybeUninit::uninit();
-    let peripherals = unsafe {
-        PERIPHERALS.write(board_peripherals)
-    };
-
-    // Spawn normal application tasks
-    run_core0_task(spawner, controllers, peripherals).await;
-
-    // Allocate stack pointers and start shell console
-    declare_shell_pointers!(unsafe { &mut board::FS_BUF }, controllers, peripherals, pointers);
-    spawner.spawn(run_shell_task(pointers)).unwrap();
+controller::declare_active_shell_commands! {
+    {{ name_pascal }}Cli ({{ name_pascal }}CliProcessor)
 }
 
-#[embassy_executor::task]
-async fn run_shell_task(pointers: controller::shell_controller::ShellControllerPointers<{{ shell_config }}>) {
-    // Console runloop
+#[embassy_executor::main]
+async fn main(spawner: embassy_executor::Spawner) -> ! {
+    init_wire_runtime();
+
+    let (_board, board_peripherals) = BoardType::init();
+    BoardType::init_core0_monitor(Some(spawner), false);
+
+    static mut CONTROLLERS: core::mem::MaybeUninit<Controllers> = core::mem::MaybeUninit::uninit();
+    let controllers = unsafe { CONTROLLERS.write(Controllers::default()) };
+
+    static mut PERIPHERALS: core::mem::MaybeUninit<BoardPeripheralsType> =
+        core::mem::MaybeUninit::uninit();
+    let peripherals = unsafe { PERIPHERALS.write(board_peripherals) };
+
+    run_core0_task(spawner, controllers, peripherals).await;
+
+    let Ok(mut cli): Result<
+        embedded_cli::cli::Cli<::wire::WireCliWriter, core::convert::Infallible, _, _>,
+        core::convert::Infallible,
+    > = CliBuilder::default()
+        .writer(::wire::WireCliWriter)
+        .prompt("\r\nshell> ")
+        .build();
+
+    declare_shell_pointers!(unsafe { &mut board::FS_BUF }, controllers, peripherals, pointers);
+    let mut processor = ShellController::<{{ shell_config }}>::new(pointers);
+    let mut local_proc = {{ name_pascal }}CliProcessor::new(&mut processor);
+
+    ::wire::run_shell_loop!(&mut cli, &mut local_proc, {{ name_pascal }}Cli, "\r\nshell> ")
 }

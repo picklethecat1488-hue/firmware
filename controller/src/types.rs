@@ -3,17 +3,6 @@
 use model::types::Direction;
 pub use platform::types::{MapFilesystem, QueueFilesystem};
 
-macro_rules! dummy_debug {
-    ($ty:ident) => {
-        #[cfg(all(target_arch = "arm", target_os = "none"))]
-        impl core::fmt::Debug for $ty {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str(stringify!($ty))
-            }
-        }
-    };
-}
-
 pub use model::types::Device;
 pub use platform::types::{BatteryStatus, DeviceSupport, GestureAction, ProximityAction};
 
@@ -169,13 +158,6 @@ pub enum ThermalState {
     Overheating,
 }
 
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-impl core::fmt::Debug for ThermalState {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("ThermalState")
-    }
-}
-
 /// The operating states of the motor.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
@@ -237,11 +219,5 @@ impl From<MotorCalState> for model::calibration::FourPointRef {
         }
     }
 }
-
-dummy_debug!(SensorMetadata);
-dummy_debug!(SensorDirection);
-dummy_debug!(MotorState);
-dummy_debug!(MotorSafetyStatus);
-dummy_debug!(MotorCalState);
 
 pub use platform::ThermalUpdateAction;

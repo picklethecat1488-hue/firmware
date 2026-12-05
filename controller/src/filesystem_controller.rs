@@ -5,7 +5,6 @@ extern crate std;
 
 use crate::tracing::controller_context;
 use crate::TelemetrySender;
-use core::fmt::Write as _;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embedded_storage_async::nor_flash::{MultiwriteNorFlash, NorFlash};
@@ -61,7 +60,10 @@ impl<F: NorFlash + MultiwriteNorFlash> FilesystemController<F> {
         match res {
             Err(_e) => {
                 #[cfg(all(target_arch = "arm", target_os = "none"))]
-                defmt::error!("store_item failed: {:?}", defmt::Debug2Format(&_e));
+                defmt::error!(
+                    "store_item failed: {:?}",
+                    platform::panic_handler::StorageErrorKind::from_error(&_e)
+                );
                 #[cfg(not(all(target_arch = "arm", target_os = "none")))]
                 std::eprintln!("store_item failed: {:?}", _e);
                 Err(())
@@ -147,7 +149,10 @@ impl<F: NorFlash + MultiwriteNorFlash> FilesystemController<F> {
             Ok(None) => Ok(None),
             Err(_e) => {
                 #[cfg(all(target_arch = "arm", target_os = "none"))]
-                defmt::error!("fetch_item failed: {:?}", defmt::Debug2Format(&_e));
+                defmt::error!(
+                    "fetch_item failed: {:?}",
+                    platform::panic_handler::StorageErrorKind::from_error(&_e)
+                );
                 #[cfg(not(all(target_arch = "arm", target_os = "none")))]
                 std::eprintln!("fetch_item failed: {:?}", _e);
                 Err(())
@@ -450,11 +455,11 @@ pub async fn handle_fs_cli<
     target: Option<FormatTarget>,
     partition_name: Option<&str>,
     writer: &mut embedded_cli::writer::Writer<'_, W, E>,
-) -> Result<(), &'static str> {
+) -> Result<(), platform::cli::DefStr> {
     let mut fs_buf = resolver.lock_fs_buffer()?;
     let fs_buf_static = unsafe { fs_buf.as_static_mut() };
 
-    let cmd = subcommand.ok_or("Missing fs subcommand")?;
+    let cmd = subcommand.ok_or(platform::def_str!("Missing fs subcommand"))?;
     let target = target.unwrap_or(FormatTarget::Fs);
 
     match cmd {
@@ -463,7 +468,7 @@ pub async fn handle_fs_cli<
                 FormatTarget::Fs => {
                     let range = match resolver.resolve_partition(partition_name)? {
                         crate::ResolvedPartition::Map(range, ptr) => (range.0, ptr),
-                        _ => return Err("Expected a map filesystem partition"),
+                        _ => return Err(platform::def_str!("Expected a map filesystem partition")),
                     };
                     (range.0.start, range.0.end, range.1)
                 }
@@ -471,18 +476,30 @@ pub async fn handle_fs_cli<
                     let name = partition_name.or(Some("telemetry"));
                     let range = match resolver.resolve_partition(name)? {
                         crate::ResolvedPartition::Queue(range, ptr) => (range.0, ptr),
-                        _ => return Err("Expected a telemetry/queue filesystem partition"),
+                        _ => {
+                            return Err(platform::def_str!(
+                                "Expected a telemetry/queue filesystem partition"
+                            ))
+                        }
                     };
                     (range.0.start, range.0.end, range.1)
                 }
                 FormatTarget::All => {
                     let map_partition = match resolver.resolve_partition(Some("default"))? {
                         crate::ResolvedPartition::Map(range, ptr) => (range.0, ptr),
-                        _ => return Err("Expected a map partition named 'default'"),
+                        _ => {
+                            return Err(platform::def_str!(
+                                "Expected a map partition named 'default'"
+                            ))
+                        }
                     };
                     let queue_partition = match resolver.resolve_partition(Some("telemetry"))? {
                         crate::ResolvedPartition::Queue(range, ptr) => (range.0, ptr),
-                        _ => return Err("Expected a queue partition named 'telemetry'"),
+                        _ => {
+                            return Err(platform::def_str!(
+                                "Expected a queue partition named 'telemetry'"
+                            ))
+                        }
                     };
                     (
                         map_partition.0.start,
@@ -497,11 +514,11 @@ pub async fn handle_fs_cli<
 
             match target {
                 FormatTarget::Fs => {
-                    let _ = core::writeln!(writer, "\r\nFormatting filesystem partition...");
+                    platform::cli_writeln!(writer, "\r\nFormatting filesystem partition...");
                     let res = async_flash.erase(start_address, end_address).await;
                     match res {
                         Ok(()) => {
-                            let _ = core::writeln!(
+                            platform::cli_writeln!(
                                 writer,
                                 "Formatting successful! Rebooting target system..."
                             );
@@ -513,27 +530,29 @@ pub async fn handle_fs_cli<
                             #[allow(unreachable_code)]
                             Ok(())
                         }
-                        Err(_) => Err("Formatting failed!"),
+                        Err(_) => Err(platform::def_str!("Formatting failed!")),
                     }
                 }
                 FormatTarget::Telemetry => {
-                    let _ = core::writeln!(writer, "\r\nFormatting telemetry partition...");
+                    platform::cli_writeln!(writer, "\r\nFormatting telemetry partition...");
                     let res = async_flash.erase(start_address, end_address).await;
                     match res {
                         Ok(()) => {
-                            let _ =
-                                core::writeln!(writer, "Formatting successful! Telemetry cleared.");
+                            platform::cli_writeln!(
+                                writer,
+                                "Formatting successful! Telemetry cleared."
+                            );
                             Ok(())
                         }
-                        Err(_) => Err("Formatting failed!"),
+                        Err(_) => Err(platform::def_str!("Formatting failed!")),
                     }
                 }
                 FormatTarget::All => {
-                    let _ = core::writeln!(writer, "\r\nFormatting all partitions...");
+                    platform::cli_writeln!(writer, "\r\nFormatting all partitions...");
                     let res = async_flash.erase(start_address, end_address).await;
                     match res {
                         Ok(()) => {
-                            let _ = core::writeln!(
+                            platform::cli_writeln!(
                                 writer,
                                 "Formatting successful! Rebooting target system..."
                             );
@@ -545,7 +564,7 @@ pub async fn handle_fs_cli<
                             #[allow(unreachable_code)]
                             Ok(())
                         }
-                        Err(_) => Err("Formatting failed!"),
+                        Err(_) => Err(platform::def_str!("Formatting failed!")),
                     }
                 }
             }
@@ -553,7 +572,11 @@ pub async fn handle_fs_cli<
         FilesystemSubcommand::Ls => {
             let (map_fs, flash_ptr) = match resolver.resolve_partition(partition_name)? {
                 crate::ResolvedPartition::Map(fs, ptr) => (fs, ptr),
-                _ => return Err("Requested partition is not a map filesystem"),
+                _ => {
+                    return Err(platform::def_str!(
+                        "Requested partition is not a map filesystem"
+                    ))
+                }
             };
             let flash_ref = unsafe { &mut *flash_ptr };
             let async_flash = platform::BlockingAsyncFlash(flash_ref);
@@ -563,35 +586,41 @@ pub async fn handle_fs_cli<
                 fs_buf_static,
             );
 
-            let _ = core::writeln!(writer, "\r\nListing directory...");
+            platform::cli_writeln!(writer, "\r\nListing directory...");
             let mut dir_buf = [0u8; DIR_BUF_SIZE];
             let res = fs.read_file(".dir", &mut dir_buf).await;
             match res {
                 Ok(Some(list)) => {
                     if let Ok(s) = core::str::from_utf8(list) {
-                        let _ = core::writeln!(writer, "Filename");
-                        let _ = core::writeln!(
+                        platform::cli_writeln!(writer, "Filename");
+                        platform::cli_writeln!(
                             writer,
                             "--------------------------------------------------"
                         );
                         for line in s.split('\n') {
                             if !line.is_empty() {
-                                let _ = core::writeln!(writer, "{}", line);
+                                platform::cli_writeln!(
+                                    writer,
+                                    "{}",
+                                    platform::cli::RuntimeStr(line)
+                                );
                             }
                         }
                     } else {
-                        let _ =
-                            core::writeln!(writer, "Error: Directory list contains invalid UTF-8");
+                        platform::cli_writeln!(
+                            writer,
+                            "Error: Directory list contains invalid UTF-8"
+                        );
                     }
                     Ok(())
                 }
                 Ok(None) => {
-                    let _ = core::writeln!(writer, "No files found (directory empty).");
+                    platform::cli_writeln!(writer, "No files found (directory empty).");
                     Ok(())
                 }
                 Err(()) => {
-                    let _ = core::writeln!(writer, "Error: Directory file is corrupted.");
-                    Err("Failed to read directory")
+                    platform::cli_writeln!(writer, "Error: Directory file is corrupted.");
+                    Err(platform::def_str!("Failed to read directory"))
                 }
             }
         }

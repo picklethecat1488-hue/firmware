@@ -20,6 +20,7 @@ import sys
 import time
 from typing import Dict, List, Optional, Sequence
 
+CONDA_ENV_NAME: str = "firmware-env"
 TARGET_NOFILE_LIMIT: int = 65536
 MAX_PARALLEL_WORKERS: int = 8
 
@@ -37,6 +38,42 @@ def raise_nofile_limit() -> None:
             resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
     except (OSError, ValueError):
         pass
+
+
+def resolve_conda_python(env: Dict[str, str]) -> str:
+    """Resolve `firmware-env` conda Python interpreter and prepend its `bin/` onto `env['PATH']`."""
+    candidates: List[Path] = []
+    active_prefix = env.get("CONDA_PREFIX", "").strip()
+    if active_prefix:
+        ap = Path(active_prefix)
+        if ap.name == CONDA_ENV_NAME or env.get("CONDA_DEFAULT_ENV") == CONDA_ENV_NAME:
+            candidates.append(ap)
+        elif (ap / "envs" / CONDA_ENV_NAME).is_dir():
+            candidates.append(ap / "envs" / CONDA_ENV_NAME)
+
+    home = Path.home()
+    candidates.extend(
+        [
+            home / "miniforge3" / "envs" / CONDA_ENV_NAME,
+            home / "mambaforge" / "envs" / CONDA_ENV_NAME,
+            home / "miniconda3" / "envs" / CONDA_ENV_NAME,
+            home / "anaconda3" / "envs" / CONDA_ENV_NAME,
+            Path("/workspace/miniforge3/envs") / CONDA_ENV_NAME,
+        ]
+    )
+    if active_prefix:
+        candidates.append(Path(active_prefix))
+
+    for prefix in candidates:
+        py_bin = prefix / "bin" / "python"
+        if py_bin.is_file():
+            bin_dir = str(prefix / "bin")
+            cur_path = env.get("PATH", "")
+            path_parts = [p for p in cur_path.split(os.pathsep) if p and p != bin_dir]
+            env["PATH"] = os.pathsep.join([bin_dir, *path_parts])
+            env["CONDA_PREFIX"] = str(prefix)
+            return str(py_bin)
+    return sys.executable
 
 
 def build_verification_env() -> Dict[str, str]:
@@ -110,6 +147,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=1,
         help="Number of sequential on-device `host.py test` iterations to execute.",
     )
+    parser.add_argument(
+        "--skip-bot-review",
+        dest="skip_bot_review",
+        action="store_true",
+        help="Skip offline XERXES LLM diff compliance check.",
+    )
     return parser.parse_args(argv)
 
 
@@ -121,7 +164,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     raise_nofile_limit()
     env = build_verification_env()
-    python_exe = sys.executable
+    python_exe = resolve_conda_python(env)
 
     print("Running parallel codebase validations...")
     run_step([python_exe, "tools/validation/validate_all.py"], cwd=repo_root, env=env)
@@ -142,6 +185,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print("   Running Python tests...")
     run_step([python_exe, "-m", "pytest", "-n", str(workers)], cwd=repo_root, env=env)
+
+    if not args.skip_bot_review:
+        print("Running XERXES offline compliance diff review...")
+        run_step([python_exe, "tools/bot_review.py", "--verify-hook"], cwd=repo_root, env=env)
 
     print("Building target binaries and host tools (Debug)...")
     run_step(["./tools/build/build_firmware.sh", "--debug-only"], cwd=repo_root, env=env)

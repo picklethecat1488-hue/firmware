@@ -442,6 +442,9 @@ fn test_app_skeleton_syntax_and_compiles() {
 
     // 2. App runner skeleton
     let runner_content = code_gen::render_app_runner_skeleton("test_app", "TestApp");
+    assert!(runner_content.contains("init_wire_runtime();"));
+    assert!(runner_content.contains("BoardType::init_core0_monitor(Some(spawner), true);"));
+    assert!(runner_content.contains("::wire::run_control_loop().await"));
     let parsed_runner = syn::parse_str::<syn::File>(&runner_content);
     assert!(
         parsed_runner.is_ok(),
@@ -452,10 +455,78 @@ fn test_app_skeleton_syntax_and_compiles() {
     // 3. App shell skeleton
     let shell_content =
         code_gen::render_app_shell_skeleton("test_app", "TestApp", "TestShellConfig");
+    assert!(shell_content.contains("init_wire_runtime();"));
+    assert!(shell_content.contains("BoardType::init_core0_monitor(Some(spawner), false);"));
+    assert!(shell_content.contains("::wire::run_shell_loop!"));
     let parsed_shell = syn::parse_str::<syn::File>(&shell_content);
     assert!(
         parsed_shell.is_ok(),
         "Failed to parse rendered app shell skeleton: {:?}",
         parsed_shell.err()
     );
+}
+
+#[test]
+fn test_board_codegen_gates_rtt_allocation_on_selected_transports() {
+    let uart_ble_only_toml = r#"
+        [boards.uart_ble_board]
+        chip = "MCXN947"
+        board_type = "carrier_board_wireless_only"
+        flash_base = 0x00000000
+        flash_size = 0x00200000
+        sram_size = 0x00080000
+        core0_stack_size = 24576
+        core1_stack_size = 16384
+        stack_top = 0x20080000
+        core0_stack_bottom = 0x2007A000
+        core_monitor_timeout_ms = 10000
+        core_monitor_warn_pct = 80
+        pins = {}
+        buses = {}
+        hardware_resources = {}
+        partitions = { metadata = { start = 0x001E0000, end = 0x001E8000 }, fs = { start = 0x001E8000, end = 0x001F0000 }, telemetry = { start = 0x001F0000, end = 0x00200000 } }
+
+        [[boards.uart_ble_board.streams]]
+        id = 0
+        name = "defmt"
+        protocol_version = 1
+        direction = "up"
+        encoding = "defmt"
+        transports = ["uart", "ble"]
+
+        [[boards.uart_ble_board.streams]]
+        id = 1
+        name = "cli"
+        protocol_version = 1
+        direction = "up_down"
+        encoding = "utf8"
+        transports = ["uart"]
+    "#;
+    let generated_no_swd =
+        code_gen::generate_board_definitions(uart_ble_only_toml, "uart_ble_board");
+    assert!(generated_no_swd.contains("pub const WIRE_TRANSPORT_SWD_ENABLED: bool = false;"));
+    assert!(generated_no_swd.contains("pub const WIRE_TRANSPORT_UART_ENABLED: bool = true;"));
+    assert!(generated_no_swd.contains("pub const WIRE_TRANSPORT_BLE_ENABLED: bool = true;"));
+    assert!(generated_no_swd.contains("pub const WIRE_SWD_UP_SIZE: usize = 0;"));
+    assert!(generated_no_swd.contains("pub const WIRE_SWD_DOWN_SIZE: usize = 0;"));
+    assert!(
+        !generated_no_swd.contains("declare_swd_rtt_transport!"),
+        "Boards without 'swd' in stream transports must emit zero RTT SRAM structures"
+    );
+    assert!(!generated_no_swd.contains("register_wire_backend(&BOARD_SWD_WIRE_BACKEND)"));
+    assert!(generated_no_swd.contains("pub fn init_core0_monitor"));
+    assert!(syn::parse_str::<syn::File>(&generated_no_swd).is_ok());
+
+    let root = code_gen::find_workspace_root();
+    let board_toml = fs::read_to_string(root.join("board/board.toml")).unwrap();
+    let generated_swd = code_gen::generate_board_definitions(&board_toml, "cat_detector");
+    assert!(generated_swd.contains("pub const WIRE_TRANSPORT_SWD_ENABLED: bool = true;"));
+    assert!(generated_swd.contains("::wire::declare_swd_rtt_transport!"));
+    assert!(
+        !generated_swd.contains("#[cfg(feature = \"swd-rtt\")]"),
+        "Generated macro must not gate SWD RTT behind a binary-crate feature that strips _SEGGER_RTT"
+    );
+    assert!(generated_swd.contains("::wire::register_wire_backend(&BOARD_SWD_WIRE_BACKEND);"));
+    assert!(generated_swd.contains("pub fn init_core0_monitor"));
+    assert!(syn::parse_str::<syn::File>(&generated_swd).is_ok());
 }

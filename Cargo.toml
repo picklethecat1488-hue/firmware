@@ -7,6 +7,7 @@ members = [
     "platform",
     "platform/tracing-macros",
     "platform/src/rp2040",
+    "platform/src/wire",
     "board",
     "app",
     "tools/host_fs",
@@ -20,6 +21,7 @@ default-members = [
     "peripheral",
     "controller",
     "platform",
+    "platform/src/wire",
     "app",
 ]
 

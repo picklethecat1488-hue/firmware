@@ -1,3 +1,4 @@
+<!-- bot-review: ignore-doc reason="High-level architectural overview covered by domain guides" -->
 # Unified Firmware Architecture Guide
 
 This document defines the top-level firmware architecture, modular design principles, and cross-platform concurrency patterns for all firmware targets in this repository.

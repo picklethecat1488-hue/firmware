@@ -170,10 +170,10 @@ pub struct MockI2cResolver {
 
 impl I2cResolver for MockI2cResolver {
     type I2c = MockI2c;
-    fn resolve_i2c(&self, name: Option<&str>) -> Result<&mut Self::I2c, &'static str> {
+    fn resolve_i2c(&self, name: Option<&str>) -> Result<&mut Self::I2c, crate::cli::DefStr> {
         if let Some(bus_name) = name {
             if bus_name != "i2c0" && bus_name != "default" {
-                return Err("Unknown I2C bus");
+                return crate::def_err!("Unknown I2C bus");
             }
         }
         Ok(unsafe { &mut *self.i2c.as_ptr() })
