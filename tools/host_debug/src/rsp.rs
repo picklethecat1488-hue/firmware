@@ -1,9 +1,7 @@
 //! Architecture-independent GDB Remote Serial Protocol (RSP) packet framing,
 //! typed reply status codes, XML/exec-file transfer chunking, and command dispatch.
 
-use crate::arch::{
-    parse_expedited_regnums_from_target_xml, TargetArchProfile, TargetRegisterLayout,
-};
+use crate::arch::{TargetArchProfile, TargetRegisterLayout};
 use crate::server::{DebugBackend, MAX_RANGE_STEPS_PER_PACKET};
 
 /// Maximum single RSP memory read chunk size in bytes.
@@ -302,8 +300,7 @@ impl RspCoreHandler {
         if !self.target_xml_complete {
             return RspReplyCode::SigTrap.as_reply_string();
         }
-        let expedited_regnums =
-            parse_expedited_regnums_from_target_xml(self.arch_profile.target_xml());
+        let expedited_regnums = self.arch_profile.expedited_regnums();
         let mut descs = Vec::with_capacity(expedited_regnums.len());
         for regnum in expedited_regnums {
             if let Some(reg) = self.arch_profile.lookup_gdb_register(regnum) {

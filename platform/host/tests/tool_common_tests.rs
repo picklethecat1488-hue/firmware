@@ -200,3 +200,73 @@ fn test_autodetect_project_info() {
     assert!(in_use_json.contains("\"in_use\":true"));
     assert!(in_use_json.contains("\"retryable\":true"));
 }
+
+#[test]
+fn test_target_elf_defers_strings_to_defmt_section() {
+    use object::{Object, ObjectSection};
+
+    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("Failed to locate workspace root");
+
+    let shell_elf = workspace_root.join("target/thumbv6m-none-eabi/debug/cat_detector_shell");
+    if !shell_elf.exists() {
+        let status = Command::new("cargo")
+            .current_dir(workspace_root)
+            .args([
+                "build",
+                "-p",
+                "cat_detector",
+                "--bin",
+                "cat_detector_shell",
+                "--target",
+                "thumbv6m-none-eabi",
+            ])
+            .status()
+            .expect("Failed to invoke cargo build for cat_detector_shell");
+        assert!(status.success(), "Target cat_detector_shell build failed");
+    }
+
+    let elf_bytes = fs::read(&shell_elf).expect("Failed to read cat_detector_shell ELF");
+    let obj = object::File::parse(&*elf_bytes).expect("Failed to parse cat_detector_shell ELF");
+
+    // 1. Verify `.defmt` section exists at VMA 0 (unallocated INFO section in .elf only)
+    let defmt_sec = obj
+        .section_by_name(".defmt")
+        .expect("Expected .defmt section in target ELF");
+    assert_eq!(
+        defmt_sec.address(),
+        0,
+        ".defmt section must have VMA 0 so it consumes zero target Flash/SRAM"
+    );
+    assert!(defmt_sec.size() > 0, ".defmt section must be non-empty");
+
+    let table = defmt_decoder::Table::parse(&elf_bytes)
+        .expect("Failed to parse defmt table")
+        .expect("Expected defmt symbol table in cat_detector_shell ELF");
+    assert!(
+        !table.is_empty(),
+        "Expected interned deferred strings in .defmt symbol table"
+    );
+
+    // 2. Verify `.rodata` omits deferred welcome banners, help menus, and CLI error messages
+    let rodata_bytes = obj
+        .section_by_name(".rodata")
+        .map(|s| s.data().unwrap_or(&[]))
+        .unwrap_or(&[]);
+    let rodata_lossy = String::from_utf8_lossy(rodata_bytes);
+
+    for deferred_needle in [
+        "_,,,---,,_",
+        "Type 'help' to print usage.",
+        "Battery management (status, test-alert)",
+        "Direct thermal reading (ThermalController)",
+        "Formatting successful! Telemetry cleared.",
+    ] {
+        assert!(
+            !rodata_lossy.contains(deferred_needle),
+            "Expected '{deferred_needle}' to be deferred into .defmt rather than target .rodata"
+        );
+    }
+}

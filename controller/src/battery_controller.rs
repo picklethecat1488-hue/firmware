@@ -6,7 +6,6 @@ use crate::system_controller::SystemCommand;
 use crate::telemetry_controller::BatteryTelemetryClient;
 use crate::tracing::{self, controller_context};
 use crate::{BatteryReader, BatteryReceiver, TelemetrySender};
-use core::fmt::Write as _;
 use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, RawMutex};
 use embassy_sync::mutex::Mutex;
 use model::interfaces::{FuelGauge, Tickable};
@@ -58,13 +57,6 @@ pub enum BatteryState {
     Ok,
     /// Battery voltage is low.
     Low,
-}
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-impl core::fmt::Debug for BatteryState {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("BatteryState")
-    }
 }
 /// A trait to convert state of charge and charger status to a system command.
 pub trait FromBatteryUpdate {
@@ -347,7 +339,9 @@ where
                 }
             }
             BatteryControllerError::SystemChannelSendFailed => {
-                panic!("BatteryController: Failed to send battery update to system channel!");
+                platform::target_panic!(
+                    "BatteryController: Failed to send battery update to system channel!"
+                );
             }
         }
     }
@@ -565,22 +559,22 @@ pub async fn handle_battery_cli<W, E, C>(
     resolver: &impl crate::ShellDeviceResolver<C>,
     subcommand: Option<BatterySubcommand>,
     writer: &mut embedded_cli::writer::Writer<'_, W, E>,
-) -> Result<(), &'static str>
+) -> Result<(), platform::cli::DefStr>
 where
     W: embedded_io::Write<Error = E>,
     E: embedded_io::Error,
     C: crate::ShellConfig,
 {
     let battery_ctrl = resolver.resolve_battery(None)?;
-    let cmd = subcommand.ok_or("Missing battery subcommand")?;
+    let cmd = subcommand.ok_or_else(|| platform::def_str!("Missing battery subcommand"))?;
 
     match cmd {
         BatterySubcommand::Status => {
             let (v, soc) = battery_ctrl
                 .read_battery()
                 .await
-                .map_err(|_| "Failed to read battery")?;
-            let _ = core::writeln!(
+                .map_err(|_| platform::def_str!("Failed to read battery"))?;
+            platform::cli_writeln!(
                 writer,
                 "\r\nBattery Status:\r\n  Voltage: {} mV\r\n  SoC: {}%",
                 v,
@@ -593,7 +587,7 @@ where
             battery_ctrl
                 .configure_alerts(TEST_ALERT_V_MIN_MV, TEST_ALERT_V_MAX_MV)
                 .await
-                .map_err(|_| "Failed to configure test alert thresholds")?;
+                .map_err(|_| platform::def_str!("Failed to configure test alert thresholds"))?;
 
             // 2. Poll the alert pin status directly to verify it asserts low (active-low)
             // Poll for up to 300 ms (30 iterations of 10 ms delay)
@@ -617,13 +611,13 @@ where
             battery_ctrl
                 .configure_alerts(DEFAULT_ALERT_V_MIN_MV, DEFAULT_ALERT_V_MAX_MV)
                 .await
-                .map_err(|_| "Failed to restore alert thresholds")?;
+                .map_err(|_| platform::def_str!("Failed to restore alert thresholds"))?;
 
             // 4. Clear the active status registers so the alert pin deasserts high
             let (has_v, has_soc) = battery_ctrl
                 .check_and_clear_alerts()
                 .await
-                .map_err(|_| "Failed to clear alerts")?;
+                .map_err(|_| platform::def_str!("Failed to clear alerts"))?;
 
             // 5. Poll to verify the alert pin returns high (deasserted)
             let mut deasserted = false;
@@ -642,7 +636,7 @@ where
                 }
             }
 
-            let _ = core::writeln!(
+            platform::cli_writeln!(
                 writer,
                 "\r\nPin asserted (low): {}. Pin deasserted (high): {}. Pre-clear alerts: voltage={}, soc={}",
                 asserted,
@@ -739,8 +733,9 @@ impl<MutexRaw: RawMutex + 'static, const N: usize> crate::SystemFeature<MutexRaw
         if let Some(ref battery_tx) = self.battery_tx {
             let res = battery_tx.try_send(crate::BatteryCommand::UpdateWakeLocks(wake_locks));
             #[cfg(all(target_arch = "arm", target_os = "none"))]
-            res.map_err(|_| "TrySendError")
-                .expect("Failed to signal wake locks update to battery controller");
+            if res.is_err() {
+                platform::target_panic!("Failed to signal wake locks update to battery controller");
+            }
             #[cfg(not(all(target_arch = "arm", target_os = "none")))]
             let _ = res;
         }
@@ -758,8 +753,9 @@ impl<MutexRaw: RawMutex + 'static> crate::Periodic for BatteryFeatureConfig<Mute
         if let Some(ref battery_tx) = self.battery_tx {
             let res = battery_tx.try_send(BatteryCommand::SetInterval(interval));
             #[cfg(all(target_arch = "arm", target_os = "none"))]
-            res.map_err(|_| "TrySendError")
-                .expect("Failed to send periodic interval to battery controller");
+            if res.is_err() {
+                platform::target_panic!("Failed to send periodic interval to battery controller");
+            }
             #[cfg(not(all(target_arch = "arm", target_os = "none")))]
             let _ = res;
         }

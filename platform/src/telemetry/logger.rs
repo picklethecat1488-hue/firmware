@@ -273,7 +273,8 @@ impl<W: RttWriter> RttProtocol<W> {
             unsafe {
                 critical_section::release(restore);
             }
-            panic!("defmt logger taken reentrantly");
+            // Zero-argument core::panic! avoids recursive defmt::acquire() and embeds no .rodata string.
+            core::panic!();
         }
         self.taken
             .store(true, core::sync::atomic::Ordering::Release);
@@ -312,7 +313,7 @@ impl<W: RttWriter> RttProtocol<W> {
     /// Must only be called after acquiring the logger.
     pub unsafe fn release(&self) {
         if !self.taken.load(core::sync::atomic::Ordering::Relaxed) {
-            panic!("defmt release out of context")
+            core::panic!();
         }
         let encoder: &mut defmt::Encoder = &mut *self.encoder.get();
         encoder.end_frame(|b| {

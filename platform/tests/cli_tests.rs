@@ -285,7 +285,7 @@ fn test_i2c_peek_and_poke_8_and_16_cli() {
                 None,
                 &mut writer,
             )),
-            Err("Usage: i2c peek16 <addr> <reg> [--reg16] [-b|--bus <name>]")
+            platform::def_err!("Usage: i2c peek16 <addr> <reg> [--reg16] [-b|--bus <name>]")
         );
         assert_eq!(
             futures::executor::block_on(platform::i2c::handle_i2c_cli(
@@ -298,7 +298,7 @@ fn test_i2c_peek_and_poke_8_and_16_cli() {
                 Some("0x01"),
                 &mut writer,
             )),
-            Err("Invalid 7-bit I2C address (must be 0x08..=0x77)")
+            platform::def_err!("Invalid 7-bit I2C address (must be 0x08..=0x77)")
         );
         assert_eq!(
             futures::executor::block_on(platform::i2c::handle_i2c_cli(
@@ -311,7 +311,7 @@ fn test_i2c_peek_and_poke_8_and_16_cli() {
                 Some("0xZZZZ"),
                 &mut writer,
             )),
-            Err("Invalid 16-bit hex value (expected 0x0000..=0xFFFF)")
+            platform::def_err!("Invalid 16-bit hex value (expected 0x0000..=0xFFFF)")
         );
         assert_eq!(
             futures::executor::block_on(platform::i2c::handle_i2c_cli(
@@ -324,7 +324,7 @@ fn test_i2c_peek_and_poke_8_and_16_cli() {
                 None,
                 &mut writer,
             )),
-            Err("Unknown I2C bus")
+            platform::def_err!("Unknown I2C bus")
         );
         assert_eq!(
             futures::executor::block_on(platform::i2c::handle_i2c_cli(
@@ -337,7 +337,7 @@ fn test_i2c_peek_and_poke_8_and_16_cli() {
                 None,
                 &mut writer,
             )),
-            Err("I2C peek8 transaction failed (NACK or bus timeout)")
+            platform::def_err!("I2C peek8 transaction failed (NACK or bus timeout)")
         );
     }
 }
@@ -363,6 +363,9 @@ fn test_gpio_cli() {
     }
     let output_str = core::str::from_utf8(&mock_write.buf).unwrap();
     assert!(output_str.contains("GPIO Pin Status") || output_str.contains("Mock GPIO"));
+    assert!(output_str.contains("GP0   Alt"));
+    assert!(output_str.contains("GP12  Alt"));
+    assert!(output_str.contains("GP5   Low  (0)"));
 
     // Test Gpio read
     mock_write.buf.clear();
@@ -440,7 +443,7 @@ fn test_gpio_cli() {
         ));
         assert_eq!(
             res,
-            Err("Missing pin number (expected: gpio set <pin> <0|1>)")
+            platform::def_err!("Missing pin number (expected: gpio set <pin> <0|1>)")
         );
     }
 
@@ -456,7 +459,7 @@ fn test_gpio_cli() {
         ));
         assert_eq!(
             res,
-            Err("Missing pin value (expected: gpio set <pin> <0|1>)")
+            platform::def_err!("Missing pin value (expected: gpio set <pin> <0|1>)")
         );
     }
 
@@ -470,7 +473,10 @@ fn test_gpio_cli() {
             Some(1),
             &mut writer,
         ));
-        assert_eq!(res, Err("Invalid pin number (must be 0..29)"));
+        assert_eq!(
+            res,
+            platform::def_err!("Invalid pin number (must be 0..29)")
+        );
     }
 
     // Test Gpio set on alternate function pin (GP12 - I2C0 SDA)
@@ -485,7 +491,7 @@ fn test_gpio_cli() {
         ));
         assert_eq!(
             res,
-            Err("Cannot set pin configured for alternate function (bus assigned)")
+            platform::def_err!("Cannot set pin configured for alternate function (bus assigned)")
         );
     }
 }
@@ -602,7 +608,7 @@ fn test_core_monitor_cli() {
             platform::core_monitor::handle_core_monitor_cli(&resolver, None, None, &mut writer);
         assert_eq!(
             res,
-            Err("Missing core monitor subcommand (expected: status, crash)")
+            platform::def_err!("Missing core monitor subcommand (expected: status, crash)")
         );
     }
 
@@ -617,7 +623,7 @@ fn test_core_monitor_cli() {
         );
         assert_eq!(
             res,
-            Err("Missing target core for crash (expected: core0, core1)")
+            platform::def_err!("Missing target core for crash (expected: core0, core1)")
         );
     }
 
@@ -630,6 +636,9 @@ fn test_core_monitor_cli() {
             Some("invalid_core"),
             &mut writer,
         );
-        assert_eq!(res, Err("Invalid core name (must be core0 or core1)"));
+        assert_eq!(
+            res,
+            platform::def_err!("Invalid core name (must be core0 or core1)")
+        );
     }
 }

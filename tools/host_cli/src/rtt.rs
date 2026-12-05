@@ -40,6 +40,12 @@ impl RttChannel {
     }
 
     pub fn is_empty<T: TargetAccess + ?Sized>(&self, target: &mut T) -> Result<bool, String> {
+        // `write_offset` (+12) and `read_offset` (+16) are contiguous 32-bit words in `_SEGGER_RTT`.
+        if self.read_offset_ptr == self.write_offset_ptr + 4 {
+            let mut offsets = [0u8; 8];
+            target.read_mem(self.write_offset_ptr, &mut offsets)?;
+            return Ok(offsets[0..4] == offsets[4..8]);
+        }
         let mut wr_bytes = [0u8; 4];
         let mut rd_bytes = [0u8; 4];
         target.read_mem(self.write_offset_ptr, &mut wr_bytes)?;
@@ -53,17 +59,44 @@ impl RttChannel {
         Ok(u32::from_le_bytes(flag_bytes))
     }
 
+    pub fn read_empty_and_flags<T: TargetAccess + ?Sized>(
+        &self,
+        target: &mut T,
+    ) -> Result<(bool, u32), String> {
+        if self.read_offset_ptr == self.write_offset_ptr + 4
+            && self.flags_offset_ptr == self.write_offset_ptr + 8
+        {
+            let mut raw = [0u8; 12];
+            target.read_mem(self.write_offset_ptr, &mut raw)?;
+            let is_empty = raw[0..4] == raw[4..8];
+            let flags = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+            return Ok((is_empty, flags));
+        }
+        Ok((self.is_empty(target)?, self.read_flags(target)?))
+    }
+
     pub fn read<T: TargetAccess + ?Sized>(
         &self,
         target: &mut T,
         buf: &mut [u8],
     ) -> Result<usize, String> {
-        let mut wr_bytes = [0u8; 4];
-        let mut rd_bytes = [0u8; 4];
-        target.read_mem(self.write_offset_ptr, &mut wr_bytes)?;
-        target.read_mem(self.read_offset_ptr, &mut rd_bytes)?;
-        let write = u32::from_le_bytes(wr_bytes) as usize;
-        let read = u32::from_le_bytes(rd_bytes) as usize;
+        let (write, read) = if self.read_offset_ptr == self.write_offset_ptr + 4 {
+            let mut offsets = [0u8; 8];
+            target.read_mem(self.write_offset_ptr, &mut offsets)?;
+            (
+                u32::from_le_bytes(offsets[0..4].try_into().unwrap()) as usize,
+                u32::from_le_bytes(offsets[4..8].try_into().unwrap()) as usize,
+            )
+        } else {
+            let mut wr_bytes = [0u8; 4];
+            let mut rd_bytes = [0u8; 4];
+            target.read_mem(self.write_offset_ptr, &mut wr_bytes)?;
+            target.read_mem(self.read_offset_ptr, &mut rd_bytes)?;
+            (
+                u32::from_le_bytes(wr_bytes) as usize,
+                u32::from_le_bytes(rd_bytes) as usize,
+            )
+        };
 
         if write == read {
             return Ok(0);
@@ -802,6 +835,32 @@ pub fn run_rtt(opts: RttOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
                                             device_ts_sec.map(|ts_sec| ts_sec * 1_000_000.0);
                                         let raw_msg = frame.display_message().to_string();
 
+                                        // `defmt::println!` frames (`frame.level().is_none()`) carry
+                                        // deferred target CLI responses (`platform::cli_writeln!`).
+                                        if frame.level().is_none() {
+                                            if let Some(ref mut lw) = log_file_writer {
+                                                use std::io::Write as _;
+                                                let _ = writeln!(lw, "{}", raw_msg);
+                                                let _ = lw.flush();
+                                            }
+                                            if json_events {
+                                                for cli_ev in
+                                                    host_cli::decode_defmt_println_to_cli_events(
+                                                        &raw_msg,
+                                                    )
+                                                {
+                                                    emit_json(&cli_ev);
+                                                }
+                                            } else if log_file_writer.is_none() {
+                                                if !stdout_at_bol {
+                                                    println!();
+                                                }
+                                                println!("{}", raw_msg);
+                                                stdout_at_bol = true;
+                                            }
+                                            continue;
+                                        }
+
                                         if json_events {
                                             for trace_ev in live_trace_processor
                                                 .process_defmt_frame(
@@ -1050,18 +1109,30 @@ pub fn run_rtt(opts: RttOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
             // 4. Poll RTT boot-state and shell-idle control flags on `down_channels[0]`
             if json_events && !dump {
                 if let Some(status_down) = down_channels.first() {
-                    if let Ok(flags) = status_down.read_flags(target.as_mut()) {
+                    if let Ok((status_down_empty, flags)) =
+                        status_down.read_empty_and_flags(target.as_mut())
+                    {
                         if let Some(boot_ev) = boot_status_poller.poll(flags) {
                             emit_json(&boot_ev);
                         }
                         if let (Some(cli_up), Some(cli_down)) = (cli_up_channel, cli_down_channel) {
-                            if let (Ok(up_empty), Ok(down_empty)) = (
-                                cli_up.is_empty(target.as_mut()),
-                                cli_down.is_empty(target.as_mut()),
-                            ) {
-                                if let Some(epoch) =
-                                    shell_idle_poller.poll(flags, up_empty, down_empty)
-                                {
+                            let down_res = if std::ptr::eq(status_down, cli_down) {
+                                Ok(status_down_empty)
+                            } else {
+                                cli_down.is_empty(target.as_mut())
+                            };
+                            let defmt_res = match defmt_channel {
+                                Some(ch) => ch.is_empty(target.as_mut()),
+                                None => Ok(true),
+                            };
+                            if let (Ok(up_empty), Ok(defmt_empty), Ok(down_empty)) =
+                                (cli_up.is_empty(target.as_mut()), defmt_res, down_res)
+                            {
+                                if let Some(epoch) = shell_idle_poller.poll(
+                                    flags,
+                                    up_empty && defmt_empty,
+                                    down_empty,
+                                ) {
                                     emit_json(&cli_chunk_parser.on_shell_idle(epoch));
                                 }
                             }

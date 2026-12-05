@@ -26,9 +26,6 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 }
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]
-use core::fmt::Write as FmtWrite;
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
 controller::declare_active_shell_commands! {
     CatDetectorCli (CatDetectorCliProcessor)
 }
@@ -58,39 +55,42 @@ async fn shell_main_task(spawner: Spawner, p: embassy_rp::Peripherals) {
     // Initialize board peripherals using the unified board configuration
     let mut board = app::Board::init(p).await;
 
+    // Route defmt logs and deferred CLI output to RTT
+    platform::defmt_logger::DefmtLogger::set_writer(&platform::defmt_logger::DEFAULT_RTT_WRITER);
+
     let writer = platform::rtt::RttTxWriter;
 
-    let mut cli: embedded_cli::cli::Cli<
-        platform::rtt::RttTxWriter,
+    let Ok(mut cli): Result<
+        embedded_cli::cli::Cli<platform::rtt::RttTxWriter, core::convert::Infallible, _, _>,
         core::convert::Infallible,
-        _,
-        _,
     > = CliBuilder::default()
         .writer(writer)
         .prompt("\r\nshell> ")
-        .build()
-        .map_err(|_| ())
-        .unwrap();
+        .build();
 
-    // Print welcome text using the CLI's internal writer
-    let banner = r#"
+    // Print welcome text (deferred to .defmt under `deferred-strings`)
+    let _ = cli.write(|writer| {
+        platform::cli_writeln!(
+            writer,
+            r#"
        |\      _,,,---,,_
  Zzz   /,`.-'`'    -.  ;-;;,_
       |,4-  ) )-,_. ,\ (  `'-'
      '---''(_/--'  `-'\_)  
-"#;
-    let _ = cli.write(|writer| {
-        let _ = core::writeln!(writer, "{}", banner);
-        let _ = core::writeln!(writer, "Type 'help' to print usage.");
+"#
+        );
+        platform::cli_writeln!(writer, "Type 'help' to print usage.");
         Ok(())
     });
 
     // Retrieve peripherals and store board in global OnceLock static
     let peripherals = board.take_peripherals();
     if app::BOARD.set(board).is_err() {
-        panic!("Failed to set BOARD static");
+        platform::target_panic!("Failed to set BOARD static");
     }
-    let board_ref = app::BOARD.get().unwrap();
+    let Some(board_ref) = app::BOARD.get() else {
+        platform::target_panic!("BOARD static not initialized");
+    };
 
     // Initialize board peripherals and subcontrollers
     let mut controllers = app::init_controllers(board_ref, peripherals).await;
@@ -126,7 +126,9 @@ async fn shell_main_task(spawner: Spawner, p: embassy_rp::Peripherals) {
 fn main() -> ! {
     let p = embassy_rp::init(Default::default());
     let spawner_c0 = app::spawner_core0();
-    spawner_c0.spawn(shell_main_task(spawner_c0, p)).unwrap();
+    if spawner_c0.spawn(shell_main_task(spawner_c0, p)).is_err() {
+        platform::target_panic!("Failed to spawn shell_main_task");
+    }
     app::run_executor(platform::types::CpuId::Core0);
 }
 

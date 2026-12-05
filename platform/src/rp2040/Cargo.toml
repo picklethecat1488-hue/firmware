@@ -11,7 +11,7 @@ path = "lib.rs"
 
 [dependencies]
 model = { path = "../../../model" }
-platform = { path = "../.." }
+platform = { path = "../..", default-features = false }
 embedded-hal = "1.0.0"
 embedded-hal-async = "1.0.0"
 embassy-sync = "0.6.2"
@@ -35,7 +35,8 @@ embassy-time = "0.4.0"
 defmt = "0.3"
 
 [features]
-default = ["dual-core", "rp2040_flash_2mb"]
+default = ["dual-core", "rp2040_flash_2mb", "deferred-strings"]
+deferred-strings = ["platform/deferred-strings"]
 dual-core = []
 rp2040_flash_2mb = []
 rp2040_flash_4mb = []

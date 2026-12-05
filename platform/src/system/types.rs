@@ -1,4 +1,3 @@
-use core::fmt::Write;
 use minicbor::{Decode, Encode};
 use model::types::SystemLedState;
 
@@ -82,7 +81,8 @@ impl Default for LogBuffer {
     }
 }
 
-impl Write for LogBuffer {
+#[cfg(not(all(target_arch = "arm", target_os = "none")))]
+impl core::fmt::Write for LogBuffer {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         self.write_frame(s.as_bytes());
         Ok(())
@@ -146,13 +146,21 @@ pub struct CorePanicState {
     pub message_len: u8,
 }
 
-#[cfg(all(target_arch = "arm", target_os = "none"))]
+#[cfg(all(
+    target_arch = "arm",
+    target_os = "none",
+    not(feature = "deferred-strings")
+))]
 struct BufferWriter<'a> {
     buf: &'a mut [u8],
     pos: usize,
 }
 
-#[cfg(all(target_arch = "arm", target_os = "none"))]
+#[cfg(all(
+    target_arch = "arm",
+    target_os = "none",
+    not(feature = "deferred-strings")
+))]
 impl<'a> core::fmt::Write for BufferWriter<'a> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         let bytes = s.as_bytes();
@@ -294,12 +302,21 @@ impl CorePanicState {
         }
 
         let mut msg_buf = [0u8; 64];
-        let mut writer = BufferWriter {
-            buf: &mut msg_buf,
-            pos: 0,
+        #[cfg(not(feature = "deferred-strings"))]
+        let message_len = {
+            let mut writer = BufferWriter {
+                buf: &mut msg_buf,
+                pos: 0,
+            };
+            let _ = core::fmt::write(&mut writer, format_args!("{}", info.message()));
+            writer.pos as u8
         };
-        let _ = core::fmt::write(&mut writer, format_args!("{}", info.message()));
-        let message_len = writer.pos as u8;
+        #[cfg(feature = "deferred-strings")]
+        let message_len = {
+            let _ = info;
+            let _ = &mut msg_buf;
+            0u8
+        };
 
         Self {
             panicked: core::sync::atomic::AtomicBool::new(false),
@@ -1116,6 +1133,7 @@ pub enum ProximityAction {
 
 /// Battery status summary passed to features and stored on the system controller.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
 pub struct BatteryStatus {
     /// True if the battery level is critically low.
@@ -1142,22 +1160,6 @@ pub struct DeviceSupport {
     /// True if thermal monitoring is supported.
     pub thermal: bool,
 }
-
-macro_rules! dummy_debug {
-    ($ty:ident) => {
-        #[cfg(all(target_arch = "arm", target_os = "none"))]
-        impl core::fmt::Debug for $ty {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str(stringify!($ty))
-            }
-        }
-    };
-}
-
-dummy_debug!(GestureAction);
-dummy_debug!(ProximityAction);
-dummy_debug!(BatteryStatus);
-dummy_debug!(DeviceSupport);
 
 /// Safely get a mutable reference to a static Option variable.
 #[macro_export]
