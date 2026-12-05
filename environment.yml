@@ -13,6 +13,7 @@ dependencies:
   - jinja2
   - nodejs>=20
   - pip:
+      - llama-cpp-python>=0.3.16
       - pluggy<1.7.0
       - pytest-asyncio>=1.0.0
       - debugpy

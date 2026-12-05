@@ -5,6 +5,7 @@ Architectural invariants, coding style standards, zero-globals isolation rules, 
 ---
 
 ## 1. Canonical Single-Root Module Layout & Zero Inline Template JS
+<!-- bot-review: id=JS_STYLE.CANONICAL_LAYOUT -->
 
 * **Single Canonical JS Directory**: All browser JavaScript ES modules live under a single root directory per repository:
   - `firmware`: `tools/js/` (`tools/js/core/`, `tools/js/diff/`, `tools/js/vcs/`, `tools/js/review/`, `tools/js/tracker/`, `tools/js/daemon/`, and `tools/js/static/`)
@@ -18,6 +19,7 @@ Architectural invariants, coding style standards, zero-globals isolation rules, 
 ---
 
 ## 2. Strict Zero-Globals & `RuntimeContext` Accessor Mandate
+<!-- bot-review: id=JS_STYLE.ZERO_GLOBALS -->
 
 * **No Ambient Browser Globals**: `.oxlintrc.json` explicitly omits `"browser"` from `env` and enforces `eslint(no-undef)` with `--deny-warnings`. Undeclared browser globals (`window`, `document`, `localStorage`, `sessionStorage`, `navigator`, `location`, `history`, `fetch`, `requestAnimationFrame`, `EventSource`, `WebSocket`, etc.) are compile/lint errors everywhere outside `runtime_context.js`.
 * **Single Controlled Boundary (`tools/js/core/runtime_context.js`)**:
@@ -29,6 +31,7 @@ Architectural invariants, coding style standards, zero-globals isolation rules, 
 ---
 
 ## 3. Code Style & Cleanliness Parity with Rust & Python
+<!-- bot-review: id=JS_STYLE.CODE_STYLE -->
 
 JavaScript modules are held to the exact same engineering rigor as Rust firmware crates and host Python utilities:
 
@@ -42,6 +45,7 @@ JavaScript modules are held to the exact same engineering rigor as Rust firmware
 ---
 
 ## 4. Full Diff View Visibility, HiDPI Scaling & Cross-Repo Synchronization
+<!-- bot-review: id=JS_STYLE.HIDPI_VIEWPORT -->
 
 * **Unminified Source & Zero `.js` VCS Exclusions**: Ship readable, unminified ES modules across `tools/js/`. `GitEngine` (`tools/vcs/git_engine.py`) must maintain **zero `.js` or `.mjs` path exclusions** so every JavaScript file is inspectable and reviewable line-by-line in Forge Diff View and Code Review.
 * **UI Scaling without CSS `zoom`**: Never set `document.documentElement.style.zoom` (which blurs `<canvas>` backing stores via browser raster upscaling). Drive HUD font and control scaling strictly via `--ui-scale` CSS custom properties (`tools/js/core/ui_scale.js`), and scale any 2D/WebGL `<canvas>` backing stores by physical `ctx.devicePixelRatio`.
@@ -50,6 +54,7 @@ JavaScript modules are held to the exact same engineering rigor as Rust firmware
 ---
 
 ## 5. Isolated Parallel Unit Testing & Pre-Commit Validation
+<!-- bot-review: id=JS_STYLE.UNIT_TESTING -->
 
 * **Test Isolation**: All JavaScript unit tests live in `tools/tests/js/*.test.mjs`, completely separated from production modules under `tools/js/`.
 * **Parallel Execution**: Run the Node built-in test runner concurrently across CPU cores (invoked automatically by `./tools/verify.py`):
