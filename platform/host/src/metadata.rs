@@ -7,9 +7,6 @@ pub const CHECKSUM_PREFIX_LEN: usize = 2;
 /// Partition kind discriminant for the non-volatile `metadata` `sequential_storage::map` partition.
 pub const METADATA_PARTITION_KIND: u32 = 2;
 
-/// Maximum symbol read window when resolving `PROJECT_METADATA_ELF` from host test binaries.
-const MAX_ELF_TABLE_SYMBOL_LEN: usize = 512;
-
 /// Parsed partition information deferred-loaded from `.program_metadata_elf`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionInfo {
@@ -19,6 +16,34 @@ pub struct PartitionInfo {
     pub address: u32,
     /// The size of the partition in bytes.
     pub size: usize,
+}
+
+/// Parsed wire stream descriptor deferred-loaded from `.program_metadata_elf`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamInfo {
+    /// Logical stream identifier (`0` = `defmt`, `1` = `cli`, etc.).
+    pub id: u8,
+    /// Canonical lowercase stream name (`"defmt"`, `"cli"`).
+    pub name: String,
+    /// Stream-specific wire protocol version (`1`).
+    pub protocol_version: u8,
+    /// Allowed traffic direction (`Up`, `Down`, `UpDown`).
+    pub direction: platform::types::WireStreamDirection,
+    /// Payload string encoding (`Defmt`, `Utf8`).
+    pub encoding: platform::types::WireStreamEncoding,
+    /// Physical wire transports supported by this stream (`Swd`, `Uart`, `Ble`).
+    pub transports: Vec<platform::types::WireTransportKind>,
+    /// Optional target-to-host pipe size budget in bytes.
+    pub up_size: Option<u32>,
+    /// Optional host-to-target pipe size budget in bytes.
+    pub down_size: Option<u32>,
+}
+
+impl StreamInfo {
+    /// Return `true` if this stream declares support for `transport`.
+    pub fn supports_transport(&self, transport: platform::types::WireTransportKind) -> bool {
+        self.transports.contains(&transport)
+    }
 }
 
 /// Decoded compact `<= 12`-byte on-target `.program_metadata` header.
@@ -83,6 +108,8 @@ pub struct DeferredElfTable {
     pub flash_start: u32,
     /// List of flash partitions (`fs`, `telemetry`, `metadata`).
     pub partitions: Vec<PartitionInfo>,
+    /// Declared multiplexed wire streams for this board.
+    pub streams: Vec<StreamInfo>,
 }
 
 impl DeferredElfTable {
@@ -94,9 +121,108 @@ impl DeferredElfTable {
         let expected_crc = u16::from_be_bytes([data[0], data[1]]);
         let cbor_slice = &data[CHECKSUM_PREFIX_LEN..];
         let mut decoder = minicbor::Decoder::new(cbor_slice);
-        let metadata: platform::types::ProjectMetadata<'_> = decoder
+
+        let arr_len = decoder
+            .array()
+            .map_err(|e| format!("Failed to decode ELF metadata array header: {:?}", e))?
+            .ok_or_else(|| "Indefinite-length ELF metadata array is unsupported".to_string())?;
+        if arr_len != 9 {
+            return Err(format!(
+                "Expected 9-element ELF metadata CBOR array, found {}",
+                arr_len
+            ));
+        }
+
+        let chip: &str = decoder
+            .str()
+            .map_err(|e| format!("Failed to decode chip: {:?}", e))?;
+        let flash_write_size: u32 = decoder
+            .u32()
+            .map_err(|e| format!("Failed to decode flash_write_size: {:?}", e))?;
+        let flash_erase_size: u32 = decoder
+            .u32()
+            .map_err(|e| format!("Failed to decode flash_erase_size: {:?}", e))?;
+        let stack_scan_limit: u32 = decoder
+            .u32()
+            .map_err(|e| format!("Failed to decode stack_scan_limit: {:?}", e))?;
+        let flash_start: u32 = decoder
+            .u32()
+            .map_err(|e| format!("Failed to decode flash_start: {:?}", e))?;
+        let raw_parts: [platform::types::PartitionMetadata; 3] = decoder
             .decode()
-            .map_err(|e| format!("Failed to decode deferred ELF CBOR metadata: {:?}", e))?;
+            .map_err(|e| format!("Failed to decode partitions: {:?}", e))?;
+        let board_type: &str = decoder
+            .str()
+            .map_err(|e| format!("Failed to decode board_type: {:?}", e))?;
+        let bin_name: Option<&str> = decoder
+            .decode()
+            .map_err(|e| format!("Failed to decode bin_name: {:?}", e))?;
+
+        let stream_count = decoder
+            .array()
+            .map_err(|e| format!("Failed to decode streams array header: {:?}", e))?
+            .ok_or_else(|| "Indefinite-length streams array is unsupported".to_string())?
+            as usize;
+        let mut streams = Vec::with_capacity(stream_count);
+        for _ in 0..stream_count {
+            let s_len = decoder
+                .array()
+                .map_err(|e| format!("Failed to decode stream entry header: {:?}", e))?
+                .ok_or_else(|| "Indefinite-length stream entry is unsupported".to_string())?;
+            if s_len != 8 {
+                return Err(format!(
+                    "Expected 8-element stream descriptor array, found {}",
+                    s_len
+                ));
+            }
+            let id = decoder
+                .u8()
+                .map_err(|e| format!("Failed to decode stream id: {:?}", e))?;
+            let name = decoder
+                .str()
+                .map_err(|e| format!("Failed to decode stream name: {:?}", e))?
+                .to_string();
+            let protocol_version = decoder
+                .u8()
+                .map_err(|e| format!("Failed to decode stream protocol_version: {:?}", e))?;
+            let direction: platform::types::WireStreamDirection = decoder
+                .decode()
+                .map_err(|e| format!("Failed to decode stream direction: {:?}", e))?;
+            let encoding: platform::types::WireStreamEncoding = decoder
+                .decode()
+                .map_err(|e| format!("Failed to decode stream encoding: {:?}", e))?;
+
+            let t_count = decoder
+                .array()
+                .map_err(|e| format!("Failed to decode stream transports header: {:?}", e))?
+                .ok_or_else(|| "Indefinite-length stream transports is unsupported".to_string())?
+                as usize;
+            let mut transports = Vec::with_capacity(t_count);
+            for _ in 0..t_count {
+                let tk: platform::types::WireTransportKind = decoder
+                    .decode()
+                    .map_err(|e| format!("Failed to decode stream transport: {:?}", e))?;
+                transports.push(tk);
+            }
+            let up_size: Option<u32> = decoder
+                .decode()
+                .map_err(|e| format!("Failed to decode stream up_size: {:?}", e))?;
+            let down_size: Option<u32> = decoder
+                .decode()
+                .map_err(|e| format!("Failed to decode stream down_size: {:?}", e))?;
+
+            streams.push(StreamInfo {
+                id,
+                name,
+                protocol_version,
+                direction,
+                encoding,
+                transports,
+                up_size,
+                down_size,
+            });
+        }
+
         let cbor_end = decoder.position();
         let actual_crc = platform::cbor::crc16_ccitt(&cbor_slice[..cbor_end]);
         if actual_crc != expected_crc {
@@ -105,8 +231,7 @@ impl DeferredElfTable {
                 expected_crc, actual_crc
             ));
         }
-        let partitions = metadata
-            .partitions
+        let partitions = raw_parts
             .iter()
             .map(|p| PartitionInfo {
                 kind: p.kind,
@@ -114,18 +239,19 @@ impl DeferredElfTable {
                 size: p.size as usize,
             })
             .collect();
-        let board_crc16 = platform::cbor::crc16_ccitt(metadata.board_type.as_bytes());
+        let board_crc16 = platform::cbor::crc16_ccitt(board_type.as_bytes());
         Ok(Self {
             elf_meta_crc16: expected_crc,
             board_crc16,
-            chip: metadata.chip.to_string(),
-            board_type: metadata.board_type.to_string(),
-            bin_name: metadata.bin_name.map(str::to_string),
-            flash_write_size: metadata.flash_write_size,
-            flash_erase_size: metadata.flash_erase_size,
-            stack_scan_limit: metadata.stack_scan_limit,
-            flash_start: metadata.flash_start,
+            chip: chip.to_string(),
+            board_type: board_type.to_string(),
+            bin_name: bin_name.map(str::to_string),
+            flash_write_size,
+            flash_erase_size,
+            stack_scan_limit,
+            flash_start,
             partitions,
+            streams,
         })
     }
 }
@@ -153,6 +279,8 @@ pub struct ProjectInfo {
     pub flash_start: u32,
     /// List of flash partitions (`fs`, `telemetry`, `metadata`).
     pub partitions: Vec<PartitionInfo>,
+    /// Declared multiplexed wire streams for this board.
+    pub streams: Vec<StreamInfo>,
     /// Verified 16-bit CRC-16-CCITT checksum of the compact `.program_metadata` header.
     pub checksum: u16,
     /// 16-bit CRC-16-CCITT digest of the deferred `.program_metadata_elf` table.
@@ -189,12 +317,30 @@ impl ProjectInfo {
             stack_scan_limit: elf_table.stack_scan_limit,
             flash_start: elf_table.flash_start,
             partitions: elf_table.partitions.clone(),
+            streams: elf_table.streams.clone(),
             checksum: compact.checksum,
             elf_meta_crc16: elf_table.elf_meta_crc16,
             board_crc16: elf_table.board_crc16,
             program_metadata_addr,
             program_metadata_size: compact.byte_len,
         })
+    }
+
+    /// Return `true` if at least one declared stream in `.program_metadata_elf` supports `transport`.
+    pub fn supports_transport(&self, transport: platform::types::WireTransportKind) -> bool {
+        self.streams.iter().any(|s| s.supports_transport(transport))
+    }
+
+    /// Look up a declared stream descriptor by its canonical name (`"defmt"`, `"cli"`).
+    pub fn stream_by_name(&self, name: &str) -> Option<&StreamInfo> {
+        self.streams
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Look up a declared stream descriptor by its numeric `id`.
+    pub fn stream_by_id(&self, id: u8) -> Option<&StreamInfo> {
+        self.streams.iter().find(|s| s.id == id)
     }
 
     /// Decode a raw on-device compact `.program_metadata` slice and deferred-load strings from `self`
@@ -254,7 +400,6 @@ fn read_section_or_symbol<'a>(
     file: &'a object::File<'a>,
     section_name: &str,
     symbol_names: &[&str],
-    max_fallback_len: usize,
 ) -> Result<(&'a [u8], u64, usize), String> {
     if let Some(sec) = file.section_by_name(section_name) {
         let sec_bytes = sec
@@ -296,7 +441,7 @@ fn read_section_or_symbol<'a>(
                 let slice_len = if sym_size > 0 && sym_size <= remaining {
                     sym_size
                 } else {
-                    remaining.min(max_fallback_len)
+                    remaining
                 };
                 return Ok((&sec_data[offset..offset + slice_len], sym_addr, slice_len));
             }
@@ -320,7 +465,7 @@ fn read_section_or_symbol<'a>(
             let slice_len = if sym_size > 0 && sym_size <= remaining {
                 sym_size
             } else {
-                remaining.min(max_fallback_len)
+                remaining
             };
             return Ok((
                 &section_data[offset..offset + slice_len],
@@ -351,7 +496,6 @@ pub fn read_deferred_elf_table(elf_path: &Path) -> Result<DeferredElfTable, Stri
         &file,
         ".program_metadata_elf",
         &["PROJECT_METADATA_ELF", "_PROJECT_METADATA_ELF"],
-        MAX_ELF_TABLE_SYMBOL_LEN,
     )?;
     DeferredElfTable::decode_bytes(elf_bytes)
 }
@@ -413,13 +557,11 @@ pub fn autodetect_project_info(elf_path: &Path) -> Result<ProjectInfo, String> {
         &file,
         ".program_metadata",
         &["PROJECT_METADATA", "_PROJECT_METADATA"],
-        platform::types::COMPACT_PROGRAM_METADATA_CAP,
     )?;
     let (elf_bytes, _, _) = read_section_or_symbol(
         &file,
         ".program_metadata_elf",
         &["PROJECT_METADATA_ELF", "_PROJECT_METADATA_ELF"],
-        MAX_ELF_TABLE_SYMBOL_LEN,
     )?;
 
     let compact = CompactTargetMetadata::decode_bytes(compact_bytes)?;

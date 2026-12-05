@@ -1,3 +1,4 @@
+<!-- bot-review: ignore-doc reason="CLI usage and workflow reference" -->
 # CLI Tools, Flashing, Host Daemon & Verification Workflows
 
 This guide covers toolchain prerequisites, host-based unit testing, embedded target flashing, the **Xerxes Host Workstation & Daemon** (`tools/host.py`), **Forge** VCS/review/worm tracking (`tools/forge.py`), and pre-commit verification (`./tools/verify.py`).

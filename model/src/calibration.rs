@@ -136,6 +136,15 @@ pub struct Vl53l0xCalibration {
     pub xtalk_m_mcps: [u16; MAX_PROXIMITY_SENSORS],
 }
 
+/// Errors returned when applying sensor calibration to a raw reading.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
+pub enum CalibrationError {
+    /// Attempted to apply proximity distance calibration to a non-proximity reading.
+    NonProximityReading,
+}
+
 impl Vl53l0xCalibration {
     /// Calibration filename in flash.
     pub const CALIBRATION_FILE_NAME: &'static str = "vl53l0x_cal.cbor";
@@ -145,7 +154,7 @@ impl Vl53l0xCalibration {
         &self,
         direction: crate::types::Direction,
         reading: crate::types::SensorReading,
-    ) -> Result<crate::types::SensorReading, &'static str> {
+    ) -> Result<crate::types::SensorReading, CalibrationError> {
         match reading {
             crate::types::SensorReading::Proximity(distance) => {
                 let cal = self.sensors[direction as usize];
@@ -155,7 +164,7 @@ impl Vl53l0xCalibration {
                     Ok(reading)
                 }
             }
-            _ => Err("Non-proximity reading cannot be calibrated"),
+            _ => Err(CalibrationError::NonProximityReading),
         }
     }
 }
@@ -244,12 +253,12 @@ pub trait ApplyCalibration {
 impl ApplyCalibration for () {
     type Input = crate::types::SensorReading;
     type Output = crate::types::SensorReading;
-    type Error = &'static str;
+    type Error = CalibrationError;
 
     fn apply_calibration(&self, reading: Self::Input) -> Result<Self::Output, Self::Error> {
         match reading {
             crate::types::SensorReading::Proximity(_) => Ok(reading),
-            _ => Err("Non-proximity reading cannot be calibrated"),
+            _ => Err(CalibrationError::NonProximityReading),
         }
     }
 }

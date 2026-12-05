@@ -20,7 +20,7 @@ def test_ci_gate_workflow_concurrency_and_triggers() -> None:
     assert concurrency.get("cancel-in-progress") is True, "concurrency must enable cancel-in-progress: true"
     assert "github.workflow" in str(concurrency.get("group", "")), "concurrency group must include workflow name"
 
-    # 2. Event triggers must include ready_for_review
+    # 2. Event triggers must include ready_for_review and merge_group
     on_dict = data.get("on") if "on" in data else data.get(True, {})
     on_pr = (on_dict or {}).get("pull_request", {})
     types = on_pr.get("types", [])
@@ -28,6 +28,18 @@ def test_ci_gate_workflow_concurrency_and_triggers() -> None:
     assert "opened" in types
     assert "synchronize" in types
     assert "reopened" in types
+    assert "merge_group" in (on_dict or {}), "ci-gate.yml must trigger on merge_group"
+
+    py_steps = data.get("jobs", {}).get("validate-python", {}).get("steps", [])
+    bot_step = next((s for s in py_steps if "tools/bot_review.py --ci" in s.get("run", "")), None)
+    assert bot_step is not None, "ci-gate.yml validate-python must run 'python tools/bot_review.py --ci'"
+
+    nightly_data = yaml.safe_load(
+        (WORKSPACE_ROOT / ".github" / "workflows" / "nightly.yml").read_text(encoding="utf-8")
+    )
+    bot_job = nightly_data.get("jobs", {}).get("bot-rule-compliance")
+    assert bot_job is not None, "nightly.yml must define dedicated 'bot-rule-compliance' job"
+    assert not bot_job.get("continue-on-error"), "bot-rule-compliance job must not suppress failures"
 
 
 def test_environment_yml_and_workflows_support_async_device_harness() -> None:

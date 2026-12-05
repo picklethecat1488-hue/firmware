@@ -2,8 +2,6 @@
 
 include!(concat!(env!("OUT_DIR"), "/generated_gpio.rs"));
 
-use core::fmt::Write as _;
-
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 use embassy_rp::gpio::Flex;
 
@@ -20,10 +18,95 @@ crate::subcommand_enum! {
     "status, read, set"
 }
 
+/// Sampled state of a single GPIO pad for `gpio status` / `gpio read` CLI tables.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+pub enum GpioPinDisplayState {
+    /// Assigned to an alternate hardware peripheral bus (I2C, PIO, UART, etc.).
+    Alt,
+    /// Configured as GPIO and reading logic Low (`0`).
+    Low,
+    /// Configured as GPIO and reading logic High (`1`).
+    High,
+}
+
+impl GpioPinDisplayState {
+    fn status_label(self) -> crate::cli::table::FixedLabel {
+        match self {
+            Self::Alt => crate::fixed_label!("Alt"),
+            Self::High => crate::fixed_label!("High (1)"),
+            Self::Low => crate::fixed_label!("Low  (0)"),
+        }
+    }
+
+    fn compact_label(self) -> crate::cli::table::FixedLabel {
+        match self {
+            Self::Alt => crate::fixed_label!("Alt"),
+            Self::Low => crate::fixed_label!("0"),
+            Self::High => crate::fixed_label!("1"),
+        }
+    }
+}
+
+/// Six-column compact GPIO row (`GP0..GP5`, etc.) rendered identically on target and host.
+#[derive(Copy, Clone)]
+#[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+pub struct GpioPinLevelsRow {
+    /// Starting GPIO index for this 6-pin row (`0`, `6`, `12`, `18`, `24`).
+    pub base_pin: u32,
+    /// Sampled state of the 6 consecutive pins in this row.
+    pub states: [GpioPinDisplayState; 6],
+}
+
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+impl defmt::Format for GpioPinLevelsRow {
+    fn format(&self, fmt: defmt::Formatter) {
+        use crate::cli::table::{PadRight, PairCell};
+        let gp_prefix = crate::fixed_label!("GP");
+        for (col, state) in self.states.iter().enumerate() {
+            let p = self.base_pin + col as u32;
+            defmt::write!(
+                fmt,
+                "{}: {}",
+                PadRight(PairCell(gp_prefix, p), 4),
+                PadRight(state.compact_label(), 4)
+            );
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
+impl core::fmt::Display for GpioPinLevelsRow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use crate::cli::table::{PadRight, PairCell};
+        let gp_prefix = crate::fixed_label!("GP");
+        for (col, state) in self.states.iter().enumerate() {
+            let p = self.base_pin + col as u32;
+            write!(
+                f,
+                "{}: {}",
+                PadRight(PairCell(gp_prefix, p), 4),
+                PadRight(state.compact_label(), 4)
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Checks if a specific GPIO pin is at a high logic level given a bitmask.
 #[inline]
 pub fn is_pin_high(bitmask: u32, pin: u32) -> bool {
     (bitmask & (1 << pin)) != 0
+}
+
+fn emit_gpio_status_pin<W: embedded_io::Write<Error = E>, E: embedded_io::Error>(
+    writer: &mut embedded_cli::writer::Writer<'_, W, E>,
+    p: u32,
+    state: GpioPinDisplayState,
+) {
+    use crate::cli::table::{PadRight, PairCell};
+    let pin_col = PadRight(PairCell(crate::fixed_label!("GP"), p), 6);
+    crate::cli_writeln!(writer, "{}{}", pin_col, state.status_label());
 }
 
 /// Processes GPIO diagnostic CLI subcommands.
@@ -34,12 +117,10 @@ pub async fn handle_gpio_cli<W: embedded_io::Write<Error = E>, E: embedded_io::E
     pin: Option<u32>,
     value: Option<u8>,
     writer: &mut embedded_cli::writer::Writer<'_, W, E>,
-) -> Result<(), &'static str> {
-    let cmd = subcommand.ok_or("Missing gpio subcommand (expected: status, read, set)")?;
+) -> Result<(), crate::cli::DefStr> {
+    let cmd = subcommand
+        .ok_or_else(|| crate::def_str!("Missing gpio subcommand (expected: status, read, set)"))?;
 
-    // Helper macro to steal a pin and wrap in ManuallyDrop<Flex>.
-    // Suppressing Drop prevents Flex::drop from clearing pad configuration and resetting
-    // funcsel to NULL, ensuring GPIO pin directions and levels persist indefinitely.
     macro_rules! steal_flex {
         ($pin_num:expr) => {
             core::mem::ManuallyDrop::new(Flex::new(unsafe {
@@ -50,74 +131,85 @@ pub async fn handle_gpio_cli<W: embedded_io::Write<Error = E>, E: embedded_io::E
 
     match cmd {
         GpioSubcommand::Status => {
-            let _ = writeln!(writer, "GPIO Pin Status (0..29):");
-            let _ = writeln!(writer, "Pin   Level");
-            let _ = writeln!(writer, "-----------");
+            crate::cli_writeln!(writer, "GPIO Pin Status (0..29):");
+            crate::cli_writeln!(writer, "Pin   Level");
+            crate::cli_writeln!(writer, "-----------");
             for p in 0..NUM_GPIO_PINS {
-                if is_bus_assigned(p) {
-                    let _ = writeln!(writer, "GP{:<2}  Alt", p);
+                let state = if is_bus_assigned(p) {
+                    GpioPinDisplayState::Alt
                 } else {
-                    let pin = steal_flex!(p);
-                    let lvl_str = if pin.is_high() {
-                        "High (1)"
+                    let pad = steal_flex!(p);
+                    if pad.is_high() {
+                        GpioPinDisplayState::High
                     } else {
-                        "Low  (0)"
-                    };
-                    let _ = writeln!(writer, "GP{:<2}  {}", p, lvl_str);
-                }
+                        GpioPinDisplayState::Low
+                    }
+                };
+                emit_gpio_status_pin(writer, p, state);
             }
         }
         GpioSubcommand::Read => {
             if let Some(p) = pin {
                 if p >= NUM_GPIO_PINS {
-                    return Err("Invalid pin number (must be 0..29)");
+                    return crate::def_err!("Invalid pin number (must be 0..29)");
                 }
                 if is_bus_assigned(p) {
-                    let _ = writeln!(
+                    crate::cli_writeln!(
                         writer,
                         "GP{} is configured for alternate function (not GPIO)",
                         p
                     );
                 } else {
-                    let pin = steal_flex!(p);
-                    let lvl_val = if pin.is_high() { 1 } else { 0 };
-                    let _ = writeln!(writer, "GP{} level is {}", p, lvl_val);
+                    let pad = steal_flex!(p);
+                    let lvl_val: u8 = if pad.is_high() { 1 } else { 0 };
+                    crate::cli_writeln!(writer, "GP{} level is {}", p, lvl_val);
                 }
             } else {
-                let _ = writeln!(writer, "GPIO Pin Levels (0..29):");
+                crate::cli_writeln!(writer, "GPIO Pin Levels (0..29):");
                 for row in 0..5 {
-                    let mut line = heapless::String::<80>::new();
-                    for col in 0..6 {
-                        let p = row * 6 + col;
-                        if is_bus_assigned(p) {
-                            let _ = write!(line, "GP{:<2}: Alt ", p);
+                    let base_pin = row * 6;
+                    let mut states = [GpioPinDisplayState::Low; 6];
+                    for (col, slot) in states.iter_mut().enumerate() {
+                        let p = base_pin + col as u32;
+                        *slot = if is_bus_assigned(p) {
+                            GpioPinDisplayState::Alt
                         } else {
-                            let pin = steal_flex!(p);
-                            let lvl_val = if pin.is_high() { 1 } else { 0 };
-                            let _ = write!(line, "GP{:<2}: {}   ", p, lvl_val);
-                        }
+                            let pad = steal_flex!(p);
+                            if pad.is_high() {
+                                GpioPinDisplayState::High
+                            } else {
+                                GpioPinDisplayState::Low
+                            }
+                        };
                     }
-                    let _ = writeln!(writer, "{}", line);
+                    let row_fmt = GpioPinLevelsRow { base_pin, states };
+                    crate::cli_writeln!(writer, "{}", row_fmt);
                 }
             }
         }
         GpioSubcommand::Set => {
-            let p = pin.ok_or("Missing pin number (expected: gpio set <pin> <0|1>)")?;
+            let p = pin.ok_or_else(|| {
+                crate::def_str!("Missing pin number (expected: gpio set <pin> <0|1>)")
+            })?;
             if p >= NUM_GPIO_PINS {
-                return Err("Invalid pin number (must be 0..29)");
+                return crate::def_err!("Invalid pin number (must be 0..29)");
             }
             if is_bus_assigned(p) {
-                return Err("Cannot set pin configured for alternate function (bus assigned)");
+                return crate::def_err!(
+                    "Cannot set pin configured for alternate function (bus assigned)"
+                );
             }
-            let val = value.ok_or("Missing pin value (expected: gpio set <pin> <0|1>)")?;
-            let mut pin = steal_flex!(p);
-            pin.set_as_output();
+            let val = value.ok_or_else(|| {
+                crate::def_str!("Missing pin value (expected: gpio set <pin> <0|1>)")
+            })?;
+            let mut pad = steal_flex!(p);
+            pad.set_as_output();
             if val != 0 {
-                pin.set_high();
-                let _ = writeln!(writer, "GP{} set to High (1)", p);
+                pad.set_high();
+                crate::cli_writeln!(writer, "GP{} set to High (1)", p);
             } else {
-                pin.set_low();
-                let _ = writeln!(writer, "GP{} set to Low (0)", p);
+                pad.set_low();
+                crate::cli_writeln!(writer, "GP{} set to Low (0)", p);
             }
         }
     }
@@ -132,64 +224,72 @@ pub async fn handle_gpio_cli<W: embedded_io::Write<Error = E>, E: embedded_io::E
     pin: Option<u32>,
     value: Option<u8>,
     writer: &mut embedded_cli::writer::Writer<'_, W, E>,
-) -> Result<(), &'static str> {
-    let cmd = subcommand.ok_or("Missing gpio subcommand (expected: status, read, set)")?;
+) -> Result<(), crate::cli::DefStr> {
+    let cmd = subcommand
+        .ok_or_else(|| crate::def_str!("Missing gpio subcommand (expected: status, read, set)"))?;
     match cmd {
         GpioSubcommand::Status => {
-            let _ = writeln!(writer, "Mock GPIO Pin Status (0..29):");
-            let _ = writeln!(writer, "Pin   Level");
-            let _ = writeln!(writer, "-----------");
+            crate::cli_writeln!(writer, "Mock GPIO Pin Status (0..29):");
+            crate::cli_writeln!(writer, "Pin   Level");
+            crate::cli_writeln!(writer, "-----------");
             for p in 0..NUM_GPIO_PINS {
-                if is_bus_assigned(p) {
-                    let _ = writeln!(writer, "GP{:<2}  Alt", p);
+                let state = if is_bus_assigned(p) {
+                    GpioPinDisplayState::Alt
                 } else {
-                    let _ = writeln!(writer, "GP{:<2}  Low  (0)", p);
-                }
+                    GpioPinDisplayState::Low
+                };
+                emit_gpio_status_pin(writer, p, state);
             }
         }
         GpioSubcommand::Read => {
             if let Some(p) = pin {
                 if p >= NUM_GPIO_PINS {
-                    return Err("Invalid pin number (must be 0..29)");
+                    return crate::def_err!("Invalid pin number (must be 0..29)");
                 }
                 if is_bus_assigned(p) {
-                    let _ = writeln!(
+                    crate::cli_writeln!(
                         writer,
                         "GP{} is configured for alternate function (not GPIO)",
                         p
                     );
                 } else {
-                    let _ = writeln!(writer, "GP{} level is 0", p);
+                    crate::cli_writeln!(writer, "GP{} level is 0", p);
                 }
             } else {
-                let _ = writeln!(writer, "Mock GPIO Pin Levels (0..29):");
+                crate::cli_writeln!(writer, "Mock GPIO Pin Levels (0..29):");
                 for row in 0..5 {
-                    let mut line = heapless::String::<80>::new();
-                    for col in 0..6 {
-                        let p = row * 6 + col;
+                    let base_pin = row * 6;
+                    let mut states = [GpioPinDisplayState::Low; 6];
+                    for (col, slot) in states.iter_mut().enumerate() {
+                        let p = base_pin + col as u32;
                         if is_bus_assigned(p) {
-                            let _ = write!(line, "GP{:<2}: Alt ", p);
-                        } else {
-                            let _ = write!(line, "GP{:<2}: 0   ", p);
+                            *slot = GpioPinDisplayState::Alt;
                         }
                     }
-                    let _ = writeln!(writer, "{}", line);
+                    let row_fmt = GpioPinLevelsRow { base_pin, states };
+                    crate::cli_writeln!(writer, "{}", row_fmt);
                 }
             }
         }
         GpioSubcommand::Set => {
-            let p = pin.ok_or("Missing pin number (expected: gpio set <pin> <0|1>)")?;
+            let p = pin.ok_or_else(|| {
+                crate::def_str!("Missing pin number (expected: gpio set <pin> <0|1>)")
+            })?;
             if p >= NUM_GPIO_PINS {
-                return Err("Invalid pin number (must be 0..29)");
+                return crate::def_err!("Invalid pin number (must be 0..29)");
             }
             if is_bus_assigned(p) {
-                return Err("Cannot set pin configured for alternate function (bus assigned)");
+                return crate::def_err!(
+                    "Cannot set pin configured for alternate function (bus assigned)"
+                );
             }
-            let val = value.ok_or("Missing pin value (expected: gpio set <pin> <0|1>)")?;
+            let val = value.ok_or_else(|| {
+                crate::def_str!("Missing pin value (expected: gpio set <pin> <0|1>)")
+            })?;
             if val != 0 {
-                let _ = writeln!(writer, "Mock GP{} set to High (1)", p);
+                crate::cli_writeln!(writer, "Mock GP{} set to High (1)", p);
             } else {
-                let _ = writeln!(writer, "Mock GP{} set to Low (0)", p);
+                crate::cli_writeln!(writer, "Mock GP{} set to Low (0)", p);
             }
         }
     }

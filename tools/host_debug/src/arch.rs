@@ -194,6 +194,11 @@ pub trait TargetArchProfile: Send + Sync {
     /// Rendered GDB `memory-map` XML document built dynamically from processor memory regions (or `""` if unspecified).
     fn memory_map_xml(&self) -> &str;
 
+    /// Pre-parsed expedited `T05` stop-reply GDB `regnum`s extracted from `target.xml`.
+    fn expedited_regnums(&self) -> Vec<u32> {
+        parse_expedited_regnums_from_target_xml(self.target_xml())
+    }
+
     /// Ordered slice of registers serialized in `g` / `G` general-register packets.
     fn general_registers(&self) -> &[RegisterDescriptor];
 
@@ -223,6 +228,7 @@ pub struct TargetRegisterLayout {
     flattened: Vec<RegisterDescriptor>,
     rendered_xml: String,
     rendered_memory_map_xml: String,
+    expedited_regnums: Vec<u32>,
 }
 
 impl TargetRegisterLayout {
@@ -237,6 +243,7 @@ impl TargetRegisterLayout {
             features: &features,
         };
         let rendered_xml = tpl.render().expect("render target.xml.jinja");
+        let expedited_regnums = parse_expedited_regnums_from_target_xml(&rendered_xml);
         let rendered_memory_map_xml = if memory_regions.is_empty() {
             String::new()
         } else {
@@ -256,6 +263,7 @@ impl TargetRegisterLayout {
             flattened,
             rendered_xml,
             rendered_memory_map_xml,
+            expedited_regnums,
         }
     }
 
@@ -281,6 +289,10 @@ impl TargetArchProfile for TargetRegisterLayout {
 
     fn memory_map_xml(&self) -> &str {
         &self.rendered_memory_map_xml
+    }
+
+    fn expedited_regnums(&self) -> Vec<u32> {
+        self.expedited_regnums.clone()
     }
 
     fn general_registers(&self) -> &[RegisterDescriptor] {

@@ -34,6 +34,7 @@ def main() -> None:
             {
                 "event": "session_started",
                 "chip": "rp2040",
+                "transport": "swd",
                 "defmt": True,
                 "cli_up": True,
                 "cli_down": True,

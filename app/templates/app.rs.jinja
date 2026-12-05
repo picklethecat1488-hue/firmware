@@ -5,22 +5,22 @@
 
 use {{ name_snake }}::*;
 
+board::emit_project_metadata!();
+
 #[embassy_executor::main]
-async fn main(spawner: embassy_executor::Spawner) {
-    // Initialize board Support Package
+async fn main(spawner: embassy_executor::Spawner) -> ! {
+    init_wire_runtime();
+
     let (_board, board_peripherals) = BoardType::init();
+    BoardType::init_core0_monitor(Some(spawner), true);
 
-    // Allocate static memory for controllers
     static mut CONTROLLERS: core::mem::MaybeUninit<Controllers> = core::mem::MaybeUninit::uninit();
-    let controllers = unsafe {
-        CONTROLLERS.write(Controllers::default())
-    };
+    let controllers = unsafe { CONTROLLERS.write(Controllers::default()) };
 
-    static mut PERIPHERALS: core::mem::MaybeUninit<BoardPeripheralsType> = core::mem::MaybeUninit::uninit();
-    let peripherals = unsafe {
-        PERIPHERALS.write(board_peripherals)
-    };
+    static mut PERIPHERALS: core::mem::MaybeUninit<BoardPeripheralsType> =
+        core::mem::MaybeUninit::uninit();
+    let peripherals = unsafe { PERIPHERALS.write(board_peripherals) };
 
-    // Run core0 task
     run_core0_task(spawner, controllers, peripherals).await;
+    ::wire::run_control_loop().await
 }
