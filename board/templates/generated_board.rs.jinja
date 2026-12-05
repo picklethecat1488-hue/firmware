@@ -21,6 +21,21 @@ impl<'d> Board<'d> {
     pub fn is_bus_assigned(pin: u32) -> bool {
         matches!(pin, {{ bus_assigned_match() }})
     }
+
+    /// Initialize the Core 0 liveness monitor using this board's `CORE_MONITOR_TIMEOUT_MS`
+    /// and `CORE_MONITOR_WARN_PCT` thresholds declared in `board.toml`.
+    pub fn init_core0_monitor(
+        spawner: Option<embassy_executor::Spawner>,
+        reset_on_stuck: bool,
+    ) {
+        ::platform::core_monitor::init_core(
+            spawner,
+            ::platform::core_monitor::CpuId::Core0,
+            Self::CORE_MONITOR_TIMEOUT_MS,
+            Self::CORE_MONITOR_WARN_PCT,
+            reset_on_stuck,
+        );
+    }
 }
 
 #[cfg(not(all(target_arch = "arm", target_os = "none")))]
@@ -44,6 +59,13 @@ impl Board {
     pub fn is_bus_assigned(pin: u32) -> bool {
         matches!(pin, {{ bus_assigned_match() }})
     }
+
+    /// Host stub mirroring target `Board::init_core0_monitor`.
+    pub fn init_core0_monitor(
+        _spawner: Option<embassy_executor::Spawner>,
+        _reset_on_stuck: bool,
+    ) {
+    }
 }
 
 // Statically verify partition layouts
@@ -56,11 +78,12 @@ platform::assert_partitions! {
     ]
 }
 
-/// Emit the `.program_metadata` flash descriptor for binaries built on this board.
+/// Emit `.program_metadata`, `.program_metadata_elf`, transport-gated wire SRAM endpoints,
+/// and `init_wire_runtime()` for binaries built on this board.
 #[macro_export]
 macro_rules! emit_{{ name }}_project_metadata {
     () => {
-        platform::define_project_metadata! {
+        ::platform::define_project_metadata! {
             chip: "{{ chip }}",
             board_type: "{{ board_type }}",
             flash_base: {{ flash_base_hex() }},
@@ -71,7 +94,29 @@ macro_rules! emit_{{ name }}_project_metadata {
             telemetry_start: $crate::{{ name }}::Board::TELEMETRY_PARTITION_START,
             telemetry_end: $crate::{{ name }}::Board::TELEMETRY_PARTITION_END,
             metadata_start: $crate::{{ name }}::Board::METADATA_PARTITION_START,
-            metadata_end: $crate::{{ name }}::Board::METADATA_PARTITION_END
+            metadata_end: $crate::{{ name }}::Board::METADATA_PARTITION_END,
+            streams: {{ streams_expr }}
+        }
+
+        {% if swd_enabled %}
+        ::wire::declare_swd_rtt_transport!(
+            $crate::{{ name }}::Board::WIRE_SWD_UP_SIZE,
+            $crate::{{ name }}::Board::WIRE_SWD_DOWN_SIZE
+        );
+        {% endif %}
+
+        /// Register the board's selected wire transport (defaulting to [`::wire::DUMMY_WIRE_ENDPOINT`]
+        /// when SWD RTT is disabled), bind `DefmtLogger` to `::wire`, and publish `Booting`.
+        #[allow(dead_code)]
+        fn init_wire_runtime() {
+            {% if swd_enabled %}
+            #[cfg(all(target_arch = "arm", target_os = "none"))]
+            ::wire::register_wire_backend(&BOARD_SWD_WIRE_BACKEND);
+            {% endif %}
+            ::platform::defmt_logger::DefmtLogger::set_writer(
+                &::platform::defmt_logger::DEFAULT_WIRE_DEFMT_WRITER,
+            );
+            ::wire::set_boot_state(::wire::TargetBootState::Booting);
         }
     };
 }

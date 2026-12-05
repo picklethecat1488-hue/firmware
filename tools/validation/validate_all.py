@@ -28,6 +28,7 @@ from tools.validation.validate_multicore_support import validate_multicore_suppo
 from tools.validation.validate_debug_derive import validate_debug_derive
 from tools.validation.validate_controller_context import validate_controller_context
 from tools.validation.validate_constant_addresses import validate_constant_addresses
+from tools.validation.validate_string_formatting import validate_string_formatting
 from tools.validation.validate_js import validate_js
 
 # Globals for spinner control
@@ -286,6 +287,30 @@ def main():
             "Constant Address Validator",
             run_python_validator,
             (validate_constant_addresses, output_file),
+        ),
+        (
+            "String Format Validator",
+            run_python_validator,
+            (validate_string_formatting, output_file),
+        ),
+        (
+            "Cargo Check (Fallback)",
+            run_cmd,
+            (
+                [
+                    "cargo",
+                    "check",
+                    "-p",
+                    "cat_detector",
+                    "--bins",
+                    "--target",
+                    "thumbv6m-none-eabi",
+                    "--no-default-features",
+                    "--color",
+                    "never",
+                ],
+                output_file,
+            ),
         ),
         (
             "JavaScript Lint (Oxlint)",

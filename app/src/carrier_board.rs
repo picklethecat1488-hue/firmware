@@ -202,7 +202,7 @@ controller::impl_shell_config! {
     fn trigger_core_panic(
         _resolver: &controller::shell_controller::ShellController<'_, Self>,
         core_id: u32,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), platform::cli::DefStr> {
         platform::core_monitor::trigger_core_panic(core_id)
     }
 }

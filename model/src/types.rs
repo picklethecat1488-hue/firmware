@@ -1,19 +1,9 @@
 //! Domain models representing controller states and status telemetry.
 
-macro_rules! dummy_debug {
-    ($ty:ident) => {
-        #[cfg(all(target_arch = "arm", target_os = "none"))]
-        impl core::fmt::Debug for $ty {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str(stringify!($ty))
-            }
-        }
-    };
-}
-
 /// Telemetry status of the battery system.
 #[derive(Clone, Copy, PartialEq, Eq, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub enum BatteryStatus {
     /// Voltage (mV), temperature (mC), battery state, and active wake locks mask.
     #[n(0)]
@@ -29,6 +19,7 @@ impl Default for BatteryStatus {
 /// Enumeration of battery states.
 #[derive(Clone, Copy, PartialEq, Eq, Default, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub enum BatteryState {
     /// Battery voltage is normal.
     #[default]
@@ -48,6 +39,7 @@ pub enum BatteryState {
 /// Represents a motor speed limited to the range -100 to 100.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub struct MotorSpeed(i8);
 
 impl<C> minicbor::Encode<C> for MotorSpeed {
@@ -103,13 +95,7 @@ impl MotorSpeed {
     }
 }
 
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-impl core::fmt::Debug for MotorSpeed {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
+#[cfg(not(all(target_arch = "arm", target_os = "none")))]
 impl core::fmt::Display for MotorSpeed {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{}", self.0)
@@ -119,6 +105,7 @@ impl core::fmt::Display for MotorSpeed {
 /// Error indicating that a motor speed value is invalid.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub struct InvalidSpeedError;
 
 impl TryFrom<u8> for MotorSpeed {
@@ -144,6 +131,7 @@ impl TryFrom<i8> for MotorSpeed {
 /// Physical characteristics and specifications of the motor.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub struct MotorInfo {
     /// Number of magnetic pole pairs (9N12P = 6 pole pairs).
     pub pole_pairs: u8,
@@ -234,6 +222,7 @@ pub const fn calculate_modeled_peak_current_ma(current_ma: i32, on_time_ns: u32)
 /// average current, modeled peak current, and modeled torque.
 #[derive(Clone, Copy, PartialEq, Eq, Default, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 #[cbor(array)]
 pub struct MotorTelemetry {
     /// Commanded motor speed (-100..=100).
@@ -280,6 +269,7 @@ impl MotorTelemetry {
 /// Telemetry status of the motor (pump) system.
 #[derive(Clone, Copy, PartialEq, Eq, Default, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub enum MotorStatus {
     /// Motor is braked/stopped.
     #[default]
@@ -293,6 +283,7 @@ pub enum MotorStatus {
 /// Configuration parameters for motor timing, safety blanking, and commutation scaling.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub struct MotorConfig {
     /// Startup blanking period in ticks (e.g. 6000 ticks at 2000Hz = 3 seconds)
     /// during which safety limits/cutoff checks are bypassed.
@@ -346,6 +337,7 @@ impl MotorConfig {
 /// Telemetry status of the thermal monitoring system.
 #[derive(Clone, Copy, PartialEq, Eq, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub enum ThermalStatus {
     /// Temperature (mC) and overheating status.
     #[n(0)]
@@ -361,6 +353,7 @@ impl Default for ThermalStatus {
 /// Operating mode of the system (Active, Sleep, or PowerDown).
 #[derive(Clone, Copy, PartialEq, Eq, Default, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub enum SystemStatus {
     /// System is powered down for safe transport/boot constraints.
     #[default]
@@ -377,6 +370,7 @@ pub enum SystemStatus {
 /// Telemetry data from the battery fuel gauge.
 #[derive(Clone, Copy, PartialEq, Eq, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub enum FuelGaugeTelemetry {
     /// Battery cell voltage (mV) and state of charge percentage (0-100).
     #[n(0)]
@@ -392,6 +386,7 @@ impl Default for FuelGaugeTelemetry {
 /// A typesafe representation of a single proximity sensor reading.
 #[derive(Clone, Copy, PartialEq, Eq, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub enum SensorReading {
     /// Reading is invalid (e.g. startup stale 0 reading, sensor error).
     #[n(0)]
@@ -404,6 +399,7 @@ pub enum SensorReading {
 /// Telemetry data from the proximity (ToF) sensors.
 #[derive(Clone, Copy, PartialEq, Eq, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub enum SensorTelemetry {
     /// Telemetry status wrapping a direction and its sensor reading.
     #[n(0)]
@@ -419,6 +415,7 @@ impl Default for SensorTelemetry {
 /// State patterns of the indicator system LEDs representing operating status.
 #[derive(Clone, Copy, PartialEq, Eq, Default, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub enum SystemLedState {
     /// LED is powered off.
     #[default]
@@ -447,6 +444,7 @@ pub enum SystemLedState {
 /// Source transducer or input mechanism that originated the gesture event.
 #[derive(Clone, Copy, PartialEq, Eq, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub enum GestureSource {
     /// Azoteq IQS7222A capacitive touch strip / touchpad on the enclosure.
     #[n(0)]
@@ -462,6 +460,7 @@ pub enum GestureSource {
 /// Canonical gesture identifiers shared across RP2040 and MCX N947 platforms.
 #[derive(Clone, Copy, PartialEq, Eq, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub enum Gesture {
     /// A completed dual-sensor long press gesture (typically proximity).
     #[n(1)]
@@ -489,6 +488,7 @@ pub enum Gesture {
 /// Telemetry data from the flash storage/filesystem.
 #[derive(Clone, Copy, PartialEq, Eq, Default, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 #[cbor(array)]
 pub struct FlashEraseTelemetry {
     /// Erased sector index (offset / 4096).
@@ -505,6 +505,7 @@ pub struct FlashEraseTelemetry {
 /// State of the battery charger.
 #[derive(Clone, Copy, PartialEq, Eq, Default, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub enum ChargeState {
     /// S1=HIGH, S2=LOW: Normal Charging.
     #[n(0)]
@@ -524,6 +525,7 @@ pub enum ChargeState {
 /// Proximity sensor direction.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 #[repr(usize)]
 pub enum Direction {
     /// North direction.
@@ -563,6 +565,7 @@ impl From<Direction> for u8 {
 /// Peripheral errors.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub enum PeripheralError {
     /// An expected device ID/WHO_AM_I register value did not match.
     #[n(0)]
@@ -611,6 +614,7 @@ pub enum PeripheralError {
 /// The reason why the device booted.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub enum BootReason {
     /// Cold boot or standard power cycle.
     #[n(0)]
@@ -630,6 +634,7 @@ pub enum BootReason {
 /// Subsystem devices that can be power-managed and monitored.
 #[derive(Clone, Copy, PartialEq, Eq, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub enum Device {
     /// The motor.
     #[n(0)]
@@ -651,6 +656,7 @@ pub enum Device {
 /// Interval configuration for periodic tasks.
 #[derive(Clone, Copy, PartialEq, Eq, minicbor::Encode, minicbor::Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+#[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(defmt::Format))]
 pub enum PeriodicInterval {
     /// Disable periodic execution.
     #[n(0)]
@@ -658,61 +664,6 @@ pub enum PeriodicInterval {
     /// Run periodically with the specified interval in milliseconds.
     #[n(1)]
     UpdateMs(#[n(0)] u32),
-}
-
-dummy_debug!(BatteryStatus);
-dummy_debug!(BatteryState);
-dummy_debug!(MotorStatus);
-dummy_debug!(MotorTelemetry);
-dummy_debug!(ThermalStatus);
-dummy_debug!(SystemStatus);
-dummy_debug!(FuelGaugeTelemetry);
-dummy_debug!(SensorTelemetry);
-dummy_debug!(SystemLedState);
-dummy_debug!(Gesture);
-dummy_debug!(GestureSource);
-dummy_debug!(FlashEraseTelemetry);
-dummy_debug!(ChargeState);
-dummy_debug!(Direction);
-dummy_debug!(BootReason);
-dummy_debug!(PeriodicInterval);
-dummy_debug!(Device);
-dummy_debug!(SensorReading);
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-impl core::fmt::Debug for PeripheralError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::DeviceNotFound(id) => write!(f, "DeviceNotFound({:#x})", id),
-            Self::InvalidConfiguration => f.write_str("InvalidConfiguration"),
-            Self::NotImplemented => f.write_str("NotImplemented"),
-            Self::DeviceNotAvailable => f.write_str("DeviceNotAvailable"),
-            Self::Unknown => f.write_str("Unknown"),
-            Self::PinError => f.write_str("PinError"),
-            Self::I2CBusError(addr, reg) => {
-                write!(f, "I2CBusError(addr: {:#x}, reg: {:#x})", addr, reg)
-            }
-            Self::I2CArbitrationLoss(addr, reg) => {
-                write!(f, "I2CArbitrationLoss(addr: {:#x}, reg: {:#x})", addr, reg)
-            }
-            Self::I2COverrun(addr, reg) => {
-                write!(f, "I2COverrun(addr: {:#x}, reg: {:#x})", addr, reg)
-            }
-            Self::I2CNackAddress(addr, reg) => {
-                write!(f, "I2CNackAddress(addr: {:#x}, reg: {:#x})", addr, reg)
-            }
-            Self::I2CNackData(addr, reg) => {
-                write!(f, "I2CNackData(addr: {:#x}, reg: {:#x})", addr, reg)
-            }
-            Self::I2CNackUnknown(addr, reg) => {
-                write!(f, "I2CNackUnknown(addr: {:#x}, reg: {:#x})", addr, reg)
-            }
-            Self::I2COther(addr, reg) => write!(f, "I2COther(addr: {:#x}, reg: {:#x})", addr, reg),
-            Self::I2CUnknown(addr, reg) => {
-                write!(f, "I2CUnknown(addr: {:#x}, reg: {:#x})", addr, reg)
-            }
-        }
-    }
 }
 
 pub use crate::telemetry::TelemetryRecord;
