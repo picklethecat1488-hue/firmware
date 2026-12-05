@@ -18,21 +18,21 @@ use std::time::{Duration, Instant};
 use tool_common::{DEFAULT_GDB_CORE0_PORT, DEFAULT_GDB_CORE1_PORT, DEFAULT_RTT_BRIDGE_PORT};
 
 /// Poll interval while waiting for a running core to hit a breakpoint or receive Ctrl-C (`0x03`).
-pub const CORE_POLL_INTERVAL_MS: u64 = 5;
+pub const CORE_POLL_INTERVAL_MS: u64 = 1;
 
 /// Listener accept loop poll interval allowing clean cooperative shutdown.
 pub const ACCEPT_POLL_INTERVAL_MS: u64 = 25;
 
 /// Priority window (in milliseconds) after an interactive GDB command during which the `:50000`
-/// RTT polling bridge yields SWD probe bandwidth to GDB single-stepping.
-pub const GDB_STEP_PRIORITY_WINDOW_MS: u64 = 250;
+/// RTT polling bridge yields SWD probe bandwidth to GDB single-stepping and IDE frame/variable inspection.
+pub const GDB_STEP_PRIORITY_WINDOW_MS: u64 = 1500;
 
 /// Yield delay (in milliseconds) inserted between non-halting `:50000` RTT bridge packets while
 /// a GDB client is actively single-stepping or inspecting halted state.
-pub const RTT_BRIDGE_STEP_YIELD_MS: u64 = 40;
+pub const RTT_BRIDGE_STEP_YIELD_MS: u64 = 80;
 
 /// Maximum single-steps executed in one `vCont;r<start>,<end>` range-stepping burst before returning `S05`.
-pub const MAX_RANGE_STEPS_PER_PACKET: usize = 128;
+pub const MAX_RANGE_STEPS_PER_PACKET: usize = 512;
 
 /// Architecture-independent debug probe interface backing [`RspCoreHandler`] and the RTT memory bridge.
 pub trait DebugBackend: Send {
@@ -728,7 +728,10 @@ fn serve_core_gdb_client<B: DebugBackend>(
                             return true;
                         }
                         RspAction::WaitForHalt => {
-                            gdb_priority_until_ms.store(0, Ordering::Release);
+                            // Keep `gdb_priority_until_ms` active across short `BL` step-over runs
+                            // (`$Z1` -> `$vCont;c` -> halt -> `$z1`) so `:50000` RTT polling does not
+                            // starve SWD bandwidth mid-step; long `Continue` runs naturally expire after
+                            // `GDB_STEP_PRIORITY_WINDOW_MS` (`1.5s`).
                             match wait_until_halted_or_interrupted(
                                 &mut stream,
                                 &mut rx_buf,
@@ -739,7 +742,13 @@ fn serve_core_gdb_client<B: DebugBackend>(
                                 backend,
                                 shutdown,
                             ) {
-                                RunningWaitOutcome::HaltedOrInterrupted => {}
+                                RunningWaitOutcome::HaltedOrInterrupted => {
+                                    let resume_done_ms = clock_origin.elapsed().as_millis() as u64;
+                                    gdb_priority_until_ms.store(
+                                        resume_done_ms.saturating_add(GDB_STEP_PRIORITY_WINDOW_MS),
+                                        Ordering::Release,
+                                    );
+                                }
                                 RunningWaitOutcome::DisconnectClient => return true,
                                 RunningWaitOutcome::StreamClosed => return false,
                             }

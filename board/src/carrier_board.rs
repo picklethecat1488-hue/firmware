@@ -169,7 +169,10 @@ mod target {
 
         /// Take move-by-value peripherals owned by the board.
         pub fn take_peripherals(&mut self) -> BoardPeripherals {
-            self.peripherals.take().expect("Peripherals already taken")
+            let Some(peripherals) = self.peripherals.take() else {
+                platform::target_panic!("Peripherals already taken");
+            };
+            peripherals
         }
 
         /// Initialize Carrier Board 2.0 clocks, MPU stack guard, and peripheral drivers.
@@ -238,6 +241,13 @@ mod target {
 
     /// Carrier Board 2.0 target panic handler logging via `defmt` and triggering a debug trap.
     pub fn handle_panic(info: &core::panic::PanicInfo) -> ! {
+        platform::rtt::set_rtt_boot_state(platform::rtt::TargetBootState::Faulted);
+        #[cfg(feature = "deferred-strings")]
+        {
+            let _ = info;
+            defmt::error!("Carrier Board panic");
+        }
+        #[cfg(not(feature = "deferred-strings"))]
         defmt::error!("Carrier Board panic: {}", defmt::Display2Format(info));
         loop {
             cortex_m::asm::bkpt();

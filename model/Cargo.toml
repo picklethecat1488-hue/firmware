@@ -8,3 +8,6 @@ license.workspace = true
 minicbor = { version = "0.20.0", features = ["derive"] }
 heapless = "0.8.0"
 embedded-hal = "1.0.0"
+
+[target.'cfg(all(target_arch = "arm", target_os = "none"))'.dependencies]
+defmt = "0.3"
