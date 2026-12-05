@@ -7,9 +7,6 @@ pub const CHECKSUM_PREFIX_LEN: usize = 2;
 /// Partition kind discriminant for the non-volatile `metadata` `sequential_storage::map` partition.
 pub const METADATA_PARTITION_KIND: u32 = 2;
 
-/// Maximum symbol read window when resolving `PROJECT_METADATA_ELF` from host test binaries.
-const MAX_ELF_TABLE_SYMBOL_LEN: usize = platform::types::ELF_PROGRAM_METADATA_CAP;
-
 /// Parsed partition information deferred-loaded from `.program_metadata_elf`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionInfo {
@@ -403,7 +400,6 @@ fn read_section_or_symbol<'a>(
     file: &'a object::File<'a>,
     section_name: &str,
     symbol_names: &[&str],
-    max_fallback_len: usize,
 ) -> Result<(&'a [u8], u64, usize), String> {
     if let Some(sec) = file.section_by_name(section_name) {
         let sec_bytes = sec
@@ -445,7 +441,7 @@ fn read_section_or_symbol<'a>(
                 let slice_len = if sym_size > 0 && sym_size <= remaining {
                     sym_size
                 } else {
-                    remaining.min(max_fallback_len)
+                    remaining
                 };
                 return Ok((&sec_data[offset..offset + slice_len], sym_addr, slice_len));
             }
@@ -469,7 +465,7 @@ fn read_section_or_symbol<'a>(
             let slice_len = if sym_size > 0 && sym_size <= remaining {
                 sym_size
             } else {
-                remaining.min(max_fallback_len)
+                remaining
             };
             return Ok((
                 &section_data[offset..offset + slice_len],
@@ -500,7 +496,6 @@ pub fn read_deferred_elf_table(elf_path: &Path) -> Result<DeferredElfTable, Stri
         &file,
         ".program_metadata_elf",
         &["PROJECT_METADATA_ELF", "_PROJECT_METADATA_ELF"],
-        MAX_ELF_TABLE_SYMBOL_LEN,
     )?;
     DeferredElfTable::decode_bytes(elf_bytes)
 }
@@ -562,13 +557,11 @@ pub fn autodetect_project_info(elf_path: &Path) -> Result<ProjectInfo, String> {
         &file,
         ".program_metadata",
         &["PROJECT_METADATA", "_PROJECT_METADATA"],
-        platform::types::COMPACT_PROGRAM_METADATA_CAP,
     )?;
     let (elf_bytes, _, _) = read_section_or_symbol(
         &file,
         ".program_metadata_elf",
         &["PROJECT_METADATA_ELF", "_PROJECT_METADATA_ELF"],
-        MAX_ELF_TABLE_SYMBOL_LEN,
     )?;
 
     let compact = CompactTargetMetadata::decode_bytes(compact_bytes)?;

@@ -93,7 +93,7 @@ fn test_autodetect_project_info() {
     );
     let len = writer.len;
     fs::write(&meta_bin_path, &writer.buf[..len]).unwrap();
-    fs::write(&elf_meta_bin_path, &elf_writer.buf[..elf_writer.len]).unwrap();
+    fs::write(&elf_meta_bin_path, &elf_writer).unwrap();
 
     let status = Command::new("rustc")
         .arg(&fixture_rs)
@@ -184,11 +184,57 @@ fn test_autodetect_project_info() {
                 down_size: None,
             }],
         );
-    let other_chip_tbl = tool_common::DeferredElfTable::decode_bytes(
-        &other_chip_elf_writer.buf[..other_chip_elf_writer.len],
-    )
-    .unwrap();
+    let other_chip_tbl =
+        tool_common::DeferredElfTable::decode_bytes(&other_chip_elf_writer).unwrap();
     assert_eq!(other_chip_tbl.streams.len(), 1);
+
+    // Verify large multi-stream metadata (> 1 KB, > 24 streams) serializes and decodes with zero hardcoded cap.
+    let many_streams: Vec<platform::types::StreamMetadata<'_>> = (0u8..30u8)
+        .map(|id| platform::types::StreamMetadata {
+            id,
+            name: "diagnostic_bulk_telemetry_stream_channel",
+            protocol_version: 1,
+            direction: platform::types::WireStreamDirection::UpDown,
+            encoding: platform::types::WireStreamEncoding::Utf8,
+            transports: &[
+                platform::types::WireTransportKind::Swd,
+                platform::types::WireTransportKind::Uart,
+                platform::types::WireTransportKind::Ble,
+            ],
+            up_size: Some(65536),
+            down_size: Some(4096),
+        })
+        .collect();
+    let (large_compact, large_elf_bytes) = platform::types::ProjectMetadata::serialize_pair(
+        "MCXN947",
+        "carrier_board",
+        "carrier_board_shell",
+        true,
+        platform::types::FirmwareTraceMode::Perf,
+        128,
+        8192,
+        2048,
+        0,
+        0x001E_8000,
+        32 * 1024,
+        0x001F_0000,
+        64 * 1024,
+        0x001E_0000,
+        32 * 1024,
+        &many_streams,
+    );
+    assert!(
+        large_elf_bytes.len() > 1500,
+        "Expected large ELF metadata > 1500 B, got {}",
+        large_elf_bytes.len()
+    );
+    assert!(large_compact.len <= 12);
+    let decoded_large = tool_common::DeferredElfTable::decode_bytes(&large_elf_bytes).unwrap();
+    assert_eq!(decoded_large.streams.len(), 30);
+    assert_eq!(
+        decoded_large.streams[29].name,
+        "diagnostic_bulk_telemetry_stream_channel"
+    );
     assert_eq!(
         other_chip_tbl.streams[0].transports,
         vec![
@@ -261,7 +307,7 @@ fn test_autodetect_project_info() {
 
 #[test]
 fn test_target_elf_defers_strings_to_defmt_section() {
-    use object::{Object, ObjectSection};
+    use object::{Object, ObjectSection, ObjectSymbol};
 
     let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -325,6 +371,21 @@ fn test_target_elf_defers_strings_to_defmt_section() {
         assert!(
             !rodata_lossy.contains(deferred_needle),
             "Expected '{deferred_needle}' to be deferred into .defmt rather than target .rodata"
+        );
+    }
+
+    // 3. Verify SWD-enabled board ELF exports both `_SEGGER_RTT` and `_XER_WIRE` in target SRAM
+    for required_sym in ["_SEGGER_RTT", "_XER_WIRE"] {
+        let sym_addr = obj
+            .symbols()
+            .find(|sym| sym.name() == Ok(required_sym))
+            .map(|sym| sym.address())
+            .unwrap_or_else(|| {
+                panic!("Expected symbol '{required_sym}' in SWD-enabled cat_detector_shell ELF")
+            });
+        assert!(
+            sym_addr >= 0x2000_0000,
+            "Expected '{required_sym}' in target SRAM (>= 0x2000_0000), got {sym_addr:#x}"
         );
     }
 }

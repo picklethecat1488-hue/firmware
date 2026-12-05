@@ -565,9 +565,6 @@ impl ProgramMetadataCompact {
     }
 }
 
-/// Maximum byte capacity for the deferred `.program_metadata_elf` `0 (INFO)` CBOR table (`0` bytes in target Flash).
-pub const ELF_PROGRAM_METADATA_CAP: usize = 768;
-
 /// Supported physical wire transport kinds for a multiplexed firmware stream.
 #[derive(Clone, Copy, PartialEq, Eq, Encode, Decode)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
@@ -710,9 +707,10 @@ pub struct ProjectMetadata<'a> {
 }
 
 impl<'a> ProjectMetadata<'a> {
-    /// Statically serialize deferred ELF string, partition, and stream metadata prefixed by its 16-bit CRC-16-CCITT.
+    /// Compute the exact serialized byte length (including 2-byte CRC-16-CCITT prefix) of the
+    /// `.program_metadata_elf` CBOR table at compile time without any hardcoded buffer capacity.
     #[allow(clippy::too_many_arguments)]
-    pub const fn serialize_elf_table(
+    pub const fn measure_elf_table(
         chip: &'a str,
         board_type: &'a str,
         bin_name: &'a str,
@@ -727,8 +725,8 @@ impl<'a> ProjectMetadata<'a> {
         metadata_address: u32,
         metadata_size: u32,
         streams: &[StreamMetadata<'a>],
-    ) -> crate::cbor::ConstCborWriter<ELF_PROGRAM_METADATA_CAP> {
-        let mut writer = crate::cbor::ConstCborWriter::<ELF_PROGRAM_METADATA_CAP>::new()
+    ) -> usize {
+        let mut sizer = crate::cbor::ConstCborSizer::new()
             .write_array_header(9)
             .write_str(chip)
             .write_u32(flash_write_size)
@@ -736,59 +734,162 @@ impl<'a> ProjectMetadata<'a> {
             .write_u32(stack_scan_limit)
             .write_u32(flash_start)
             .write_array_header(3)
-            // FS partition (kind = 0)
             .write_array_header(3)
             .write_u32(0)
             .write_u32(fs_address)
             .write_u32(fs_size)
-            // Telemetry partition (kind = 1)
             .write_array_header(3)
             .write_u32(1)
             .write_u32(telemetry_address)
             .write_u32(telemetry_size)
-            // Non-volatile Metadata partition (kind = 2)
             .write_array_header(3)
             .write_u32(2)
             .write_u32(metadata_address)
             .write_u32(metadata_size)
             .write_str(board_type)
             .write_str(bin_name)
-            .write_array_header(streams.len() as u8);
+            .write_array_header(streams.len());
 
         let mut s_idx = 0;
         while s_idx < streams.len() {
             let s = &streams[s_idx];
-            writer = writer
+            sizer = sizer
                 .write_array_header(8)
                 .write_u32(s.id as u32)
                 .write_str(s.name)
                 .write_u32(s.protocol_version as u32)
                 .write_u32(s.direction as u32)
                 .write_u32(s.encoding as u32)
-                .write_array_header(s.transports.len() as u8);
+                .write_array_header(s.transports.len());
 
             let mut t_idx = 0;
             while t_idx < s.transports.len() {
-                writer = writer.write_u32(s.transports[t_idx] as u32);
+                sizer = sizer.write_u32(s.transports[t_idx] as u32);
                 t_idx += 1;
             }
-            writer = writer.write_opt_u32(s.up_size).write_opt_u32(s.down_size);
+            sizer = sizer.write_opt_u32(s.up_size).write_opt_u32(s.down_size);
             s_idx += 1;
         }
 
-        writer.prepend_crc16()
+        sizer.prepend_crc16().len
     }
 
-    /// Extract the big-endian 16-bit CRC-16-CCITT prefix from a serialized ELF table writer.
-    pub const fn writer_crc16(
-        writer: &crate::cbor::ConstCborWriter<ELF_PROGRAM_METADATA_CAP>,
-    ) -> u16 {
-        ((writer.buf[0] as u16) << 8) | (writer.buf[1] as u16)
-    }
-
-    /// Build both the deferred `.program_metadata_elf` table and compact `<= 12`-byte `.program_metadata` header.
+    /// Serialize deferred ELF string, partition, and stream metadata into `out`, returning `(written_len, crc16)`.
     #[allow(clippy::too_many_arguments)]
-    pub const fn serialize_pair(
+    pub const fn serialize_elf_table_into(
+        chip: &'a str,
+        board_type: &'a str,
+        bin_name: &'a str,
+        flash_write_size: u32,
+        flash_erase_size: u32,
+        stack_scan_limit: u32,
+        flash_start: u32,
+        fs_address: u32,
+        fs_size: u32,
+        telemetry_address: u32,
+        telemetry_size: u32,
+        metadata_address: u32,
+        metadata_size: u32,
+        streams: &[StreamMetadata<'a>],
+        out: &mut [u8],
+    ) -> (usize, u16) {
+        let mut w = crate::cbor::SliceCborWriter::new(out);
+        w.write_array_header(9);
+        w.write_str(chip);
+        w.write_u32(flash_write_size);
+        w.write_u32(flash_erase_size);
+        w.write_u32(stack_scan_limit);
+        w.write_u32(flash_start);
+        w.write_array_header(3);
+        // FS partition (kind = 0)
+        w.write_array_header(3);
+        w.write_u32(0);
+        w.write_u32(fs_address);
+        w.write_u32(fs_size);
+        // Telemetry partition (kind = 1)
+        w.write_array_header(3);
+        w.write_u32(1);
+        w.write_u32(telemetry_address);
+        w.write_u32(telemetry_size);
+        // Non-volatile Metadata partition (kind = 2)
+        w.write_array_header(3);
+        w.write_u32(2);
+        w.write_u32(metadata_address);
+        w.write_u32(metadata_size);
+        w.write_str(board_type);
+        w.write_str(bin_name);
+        w.write_array_header(streams.len());
+
+        let mut s_idx = 0;
+        while s_idx < streams.len() {
+            let s = &streams[s_idx];
+            w.write_array_header(8);
+            w.write_u32(s.id as u32);
+            w.write_str(s.name);
+            w.write_u32(s.protocol_version as u32);
+            w.write_u32(s.direction as u32);
+            w.write_u32(s.encoding as u32);
+            w.write_array_header(s.transports.len());
+
+            let mut t_idx = 0;
+            while t_idx < s.transports.len() {
+                w.write_u32(s.transports[t_idx] as u32);
+                t_idx += 1;
+            }
+            w.write_opt_u32(s.up_size);
+            w.write_opt_u32(s.down_size);
+            s_idx += 1;
+        }
+
+        let crc = w.prepend_crc16();
+        (w.len(), crc)
+    }
+
+    /// Statically serialize deferred ELF metadata into an exact-sized `[u8; CAP]` array alongside its CRC-16.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn serialize_elf_table<const CAP: usize>(
+        chip: &'a str,
+        board_type: &'a str,
+        bin_name: &'a str,
+        flash_write_size: u32,
+        flash_erase_size: u32,
+        stack_scan_limit: u32,
+        flash_start: u32,
+        fs_address: u32,
+        fs_size: u32,
+        telemetry_address: u32,
+        telemetry_size: u32,
+        metadata_address: u32,
+        metadata_size: u32,
+        streams: &[StreamMetadata<'a>],
+    ) -> ([u8; CAP], u16) {
+        let mut buf = [0u8; CAP];
+        let (written, crc) = Self::serialize_elf_table_into(
+            chip,
+            board_type,
+            bin_name,
+            flash_write_size,
+            flash_erase_size,
+            stack_scan_limit,
+            flash_start,
+            fs_address,
+            fs_size,
+            telemetry_address,
+            telemetry_size,
+            metadata_address,
+            metadata_size,
+            streams,
+            &mut buf,
+        );
+        assert!(written == CAP);
+        (buf, crc)
+    }
+
+    /// Build both the compact `<= 12`-byte `.program_metadata` header and dynamically sized
+    /// `.program_metadata_elf` `Vec<u8>` table on host without any fixed buffer limit.
+    #[cfg(not(all(target_arch = "arm", target_os = "none")))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn serialize_pair(
         chip: &'a str,
         board_type: &'a str,
         bin_name: &'a str,
@@ -807,9 +908,9 @@ impl<'a> ProjectMetadata<'a> {
         streams: &[StreamMetadata<'a>],
     ) -> (
         crate::cbor::ConstCborWriter<COMPACT_PROGRAM_METADATA_CAP>,
-        crate::cbor::ConstCborWriter<ELF_PROGRAM_METADATA_CAP>,
+        Vec<u8>,
     ) {
-        let elf_writer = Self::serialize_elf_table(
+        let exact_len = Self::measure_elf_table(
             chip,
             board_type,
             bin_name,
@@ -825,11 +926,29 @@ impl<'a> ProjectMetadata<'a> {
             metadata_size,
             streams,
         );
-        let elf_crc = Self::writer_crc16(&elf_writer);
+        let mut elf_bytes = vec![0u8; exact_len];
+        let (written, elf_crc) = Self::serialize_elf_table_into(
+            chip,
+            board_type,
+            bin_name,
+            flash_write_size,
+            flash_erase_size,
+            stack_scan_limit,
+            flash_start,
+            fs_address,
+            fs_size,
+            telemetry_address,
+            telemetry_size,
+            metadata_address,
+            metadata_size,
+            streams,
+            &mut elf_bytes,
+        );
+        debug_assert_eq!(written, exact_len);
         let board_crc = crate::cbor::crc16_ccitt(board_type.as_bytes());
         let compact_writer =
             ProgramMetadataCompact::serialize(elf_crc, board_crc, release_build, trace_mode);
-        (compact_writer, elf_writer)
+        (compact_writer, elf_bytes)
     }
 }
 
@@ -1127,35 +1246,50 @@ macro_rules! define_project_metadata {
         metadata_end: $metadata_end:expr,
         streams: $streams:expr $(,)?
     ) => {
-        const ELF_METADATA_WRITER: $crate::cbor::ConstCborWriter<
-            { $crate::types::ELF_PROGRAM_METADATA_CAP },
-        > = $crate::types::ProjectMetadata::serialize_elf_table(
+        const ELF_METADATA_BIN_NAME: &str = match option_env!("CARGO_BIN_NAME") {
+            Some(bin) => bin,
+            None => env!("CARGO_PKG_NAME"),
+        };
+
+        const ELF_METADATA_LEN: usize = $crate::types::ProjectMetadata::measure_elf_table(
             $chip,
             $board_type,
-            match option_env!("CARGO_BIN_NAME") {
-                Some(bin) => bin,
-                None => env!("CARGO_PKG_NAME"),
-            },
+            ELF_METADATA_BIN_NAME,
             $flash_write_size as u32,
             $flash_erase_size as u32,
             $crate::types::STACK_SCAN_LIMIT,
             $flash_base as u32,
-            // fs partition (kind = 0)
             $flash_base + $fs_start,
             $fs_end - $fs_start,
-            // telemetry partition (kind = 1)
             $flash_base + $telemetry_start,
             $telemetry_end - $telemetry_start,
-            // metadata partition (kind = 2)
             $flash_base + $metadata_start,
             $metadata_end - $metadata_start,
             $streams,
         );
 
+        const ELF_METADATA_PAIR: ([u8; ELF_METADATA_LEN], u16) =
+            $crate::types::ProjectMetadata::serialize_elf_table::<ELF_METADATA_LEN>(
+                $chip,
+                $board_type,
+                ELF_METADATA_BIN_NAME,
+                $flash_write_size as u32,
+                $flash_erase_size as u32,
+                $crate::types::STACK_SCAN_LIMIT,
+                $flash_base as u32,
+                $flash_base + $fs_start,
+                $fs_end - $fs_start,
+                $flash_base + $telemetry_start,
+                $telemetry_end - $telemetry_start,
+                $flash_base + $metadata_start,
+                $metadata_end - $metadata_start,
+                $streams,
+            );
+
         const METADATA_WRITER: $crate::cbor::ConstCborWriter<
             { $crate::types::COMPACT_PROGRAM_METADATA_CAP },
         > = $crate::types::ProgramMetadataCompact::serialize(
-            $crate::types::ProjectMetadata::writer_crc16(&ELF_METADATA_WRITER),
+            ELF_METADATA_PAIR.1,
             $crate::cbor::crc16_ccitt($board_type.as_bytes()),
             !cfg!(debug_assertions),
             $crate::types::FirmwareTraceMode::active(),
@@ -1171,15 +1305,14 @@ macro_rules! define_project_metadata {
         pub static PROJECT_METADATA: [u8; METADATA_WRITER.len] =
             $crate::cbor::extract_bytes(METADATA_WRITER.buf);
 
-        /// Deferred string & partition table stored only inside the `.elf` file (`.program_metadata_elf` `0 (INFO)`).
+        /// Exact-sized deferred string, partition & stream table stored only inside `.program_metadata_elf` (`0 (INFO)`).
         #[used]
         #[no_mangle]
         #[cfg_attr(
             all(target_arch = "arm", target_os = "none"),
             link_section = ".program_metadata_elf"
         )]
-        pub static PROJECT_METADATA_ELF: [u8; ELF_METADATA_WRITER.len] =
-            $crate::cbor::extract_bytes(ELF_METADATA_WRITER.buf);
+        pub static PROJECT_METADATA_ELF: [u8; ELF_METADATA_LEN] = ELF_METADATA_PAIR.0;
 
         /// Anchor symbol to statically enforce define_project_metadata invocation.
         #[used]

@@ -482,11 +482,7 @@ fn test_query_metadata_elf_geometry_checksum_and_metadata_override() {
     let standalone_meta_path = temp_dir.join("standalone_prog_meta.bin");
     let standalone_elf_meta_path = temp_dir.join("standalone_prog_meta_elf.bin");
     std::fs::write(&standalone_meta_path, &rp_writer.buf[..rp_writer.len]).unwrap();
-    std::fs::write(
-        &standalone_elf_meta_path,
-        &rp_elf_writer.buf[..rp_elf_writer.len],
-    )
-    .unwrap();
+    std::fs::write(&standalone_elf_meta_path, &rp_elf_writer).unwrap();
     let status = Command::new("rustc")
         .arg(&fixture_rs)
         .arg("-o")
@@ -639,11 +635,7 @@ fn test_query_metadata_elf_geometry_checksum_and_metadata_override() {
     );
     let carrier_elf_meta_path = temp_dir.join("carrier_prog_meta_elf.bin");
     std::fs::write(&carrier_dump_path, &cb_writer.buf[..cb_writer.len]).unwrap();
-    std::fs::write(
-        &carrier_elf_meta_path,
-        &cb_elf_writer.buf[..cb_elf_writer.len],
-    )
-    .unwrap();
+    std::fs::write(&carrier_elf_meta_path, &cb_elf_writer).unwrap();
     let cb_status = Command::new("rustc")
         .arg(&fixture_rs)
         .arg("-o")
