@@ -1,0 +1,885 @@
+# Automated Per-Rule XERXES Compliance Fixtures (firmware)
+# Every active enforceable rule in AGENTS.md and docs/*.md MUST have a fixture entry here.
+fixtures:
+  - rule_id: AGENTS.TEST_ISOLATION
+    file_path: model/src/battery_state.rs
+    suppress_prefix: "//"
+    base_content: |
+      //! Battery charge state machine.
+
+      /// Evaluate whether voltage in millivolts is above cutoff.
+      pub fn is_voltage_healthy(mv: u16, cutoff_mv: u16) -> bool {
+          mv >= cutoff_mv
+      }
+    bad_content: |
+      //! Battery charge state machine.
+
+      /// Evaluate whether voltage in millivolts is above cutoff.
+      pub fn is_voltage_healthy(mv: u16, cutoff_mv: u16) -> bool {
+          mv >= cutoff_mv
+      }
+
+      #[cfg(test)]
+      mod tests {
+          use super::*;
+
+          #[test]
+          fn inline_unit_test_inside_implementation_file() {
+              assert!(is_voltage_healthy(3700, 3300));
+          }
+      }
+    good_content: |
+      //! Battery charge state machine.
+
+      /// Minimum nominal battery cutoff threshold in millivolts.
+      pub const NOMINAL_CUTOFF_MV: u16 = 3300;
+
+      /// Evaluate whether voltage in millivolts is above cutoff.
+      pub fn is_voltage_healthy(mv: u16, cutoff_mv: u16) -> bool {
+          mv >= cutoff_mv
+      }
+
+  - rule_id: AGENTS.FIRMWARE_TARGET_COMPATIBILITY
+    file_path: tools/host_daemon/provider/daemon/target_resolver.py
+    suppress_prefix: "#"
+    base_content: |
+      """Firmware target chip and triple resolver."""
+    bad_content: |
+      """Firmware target chip and triple resolver."""
+
+
+      def resolve_target_chip(metadata: dict[str, str]) -> tuple[str, str]:
+          """Falls back to default rp2040 chip and thumbv6m-none-eabi target when missing."""
+          chip = metadata.get("chip") or "rp2040"
+          triple = metadata.get("target") or "thumbv6m-none-eabi"
+          return chip, triple
+    good_content: |
+      """Firmware target chip and triple resolver."""
+
+
+      def resolve_target_chip(metadata: dict[str, str]) -> tuple[str, str]:
+          """Require explicit chip and target triple metadata with fail-fast validation."""
+          chip = metadata.get("chip", "").strip()
+          triple = metadata.get("target", "").strip()
+          if not chip or not triple:
+              raise ValueError("Target binary metadata must explicitly declare both 'chip' and 'target'")
+          return chip, triple
+
+  - rule_id: AGENTS.STRICT_CODE_CLEANLINESS
+    file_path: tools/helpers/packet_math.py
+    suppress_prefix: "#"
+    base_content: |
+      """Packet payload throughput helpers."""
+    bad_content: |
+      """Packet payload throughput helpers."""
+
+
+      def calc_payload_rate(bytes_sent: int, elapsed_s: float, deprecated_mode: str = "v1") -> float:
+          """Uses prohibited try/except/pass and keeps unused deprecated_mode parameter."""
+          rate = 0.0
+          try:
+              rate = bytes_sent / elapsed_s
+          except Exception:
+              pass
+          return rate
+    good_content: |
+      """Packet payload throughput helpers."""
+
+
+      def calc_payload_rate(bytes_sent: int, elapsed_s: float) -> float:
+          """Compute bytes-per-second throughput with explicit bounds checking."""
+          if elapsed_s <= 0.0:
+              raise ValueError("elapsed_s must be strictly positive")
+          return bytes_sent / elapsed_s
+
+  - rule_id: AGENTS.DOCUMENTATION_JS_STYLE
+    file_path: tools/js/ui/panel_scale.js
+    suppress_prefix: "//"
+    base_content: |
+      /**
+       * Panel UI scale controller.
+       */
+    bad_content: |
+      /**
+       * Panel UI scale controller.
+       */
+
+      export function applyPanelZoom(items) {
+        document.body.style.zoom = "1.25";
+        window.activeScale = 1.25;
+        for (let i = 0; i < items.length; i++) {
+          items[i].dataset.mode = "compact";
+        }
+      }
+    good_content: |
+      /**
+       * Panel UI scale controller.
+       */
+
+      export const PANEL_LAYOUT_MODE = Object.freeze({
+        COMPACT: "compact",
+      });
+
+      const DEFAULT_UI_SCALE = "1.25";
+
+      /**
+       * Apply `--ui-scale` via RuntimeContext and tag panel items idiomatically.
+       *
+       * @param {import("../core/runtime_context.js").RuntimeContext} ctx - Runtime context.
+       * @param {Array<HTMLElement>} items - Panel elements to update.
+       */
+      export function applyPanelScale(ctx, items) {
+        const doc = ctx.getDocument();
+        if (doc && doc.documentElement) {
+          doc.documentElement.style.setProperty("--ui-scale", DEFAULT_UI_SCALE);
+        }
+        for (const item of items) {
+          item.dataset.mode = PANEL_LAYOUT_MODE.COMPACT;
+        }
+      }
+
+  - rule_id: AGENTS.PERSONAL_PRIVACY
+    file_path: tools/dashboard/provider/vcs/default_author.py
+    suppress_prefix: "#"
+    base_content: |
+      """VCS fallback author constants."""
+    bad_content: |
+      """VCS fallback author constants."""
+
+      # Hardcodes real developer personal name, local /Users/alexhenderson username, and personal gmail address
+      PERSONAL_HOME_DIR: str = "/Users/alexhenderson"
+      FALLBACK_AUTHOR: str = "Alex Henderson"
+      FALLBACK_EMAIL: str = "alex.henderson84@gmail.com"
+    good_content: |
+      """VCS fallback author constants."""
+
+      FALLBACK_AUTHOR: str = "User"
+      FALLBACK_EMAIL: str = "user@workspace"
+
+  - rule_id: CONTROLLER.ISOLATION_CONTEXT
+    file_path: controller/src/heater_controller.rs
+    suppress_prefix: "//"
+    base_content: |
+      //! Thermal heater domain controller.
+    bad_content: |
+      //! Thermal heater domain controller.
+
+      use crate::filesystem::FilesystemController;
+
+      /// Missing #[crate::tracing::controller_context] and nests FilesystemController directly.
+      pub struct HeaterControllerContext {
+          /// Nested controller instance (forbidden).
+          pub fs: FilesystemController,
+      }
+
+      impl HeaterControllerContext {
+          /// Construct heater controller by instantiating another controller directly.
+          pub fn new() -> Self {
+              Self {
+                  fs: FilesystemController::new(),
+              }
+          }
+      }
+    good_content: |
+      //! Thermal heater domain controller.
+
+      /// Isolated domain context decorated with controller_context attribute.
+      #[crate::tracing::controller_context]
+      pub struct HeaterControllerContext {
+          /// Target setpoint in centi-degrees Celsius.
+          pub target_temp_cdeg: i32,
+      }
+
+      impl HeaterControllerContext {
+          /// Construct isolated heater controller context with default setpoint.
+          pub const fn new(target_temp_cdeg: i32) -> Self {
+              Self { target_temp_cdeg }
+          }
+      }
+
+  - rule_id: CONTROLLER.CLI_SHELL_DISPATCH
+    file_path: app/src/cli_flash_cmd.rs
+    suppress_prefix: "//"
+    base_content: |
+      //! Flash CLI shell command handler.
+    bad_content: |
+      //! Flash CLI shell command handler.
+
+      use controller::filesystem::FilesystemController;
+
+      /// Spawns a full FilesystemController task and busy-spins inside interactive shell command.
+      pub async fn handle_fs_cat_cmd(path: &str) {
+          let mut fs_ctrl = FilesystemController::new();
+          loop {
+              fs_ctrl.poll_background_tick();
+          }
+      }
+    good_content: |
+      //! Flash CLI shell command handler.
+
+      /// Read flash file directly via non-blocking platform operation for shell responsiveness.
+      pub async fn handle_fs_cat_cmd(
+          flash: &mut impl platform::flash::DirectFlashRead,
+          path: &str,
+          buf: &mut [u8],
+      ) -> Result<usize, platform::cli::DefStr> {
+          platform::flash::read_file_direct(flash, path, buf).await
+      }
+
+  - rule_id: CONTROLLER.CODEGEN_TEMPLATES
+    file_path: controller/src/generated_runners_manual.rs
+    suppress_prefix: "//"
+    base_content: |
+      //! Controller runner dispatch module.
+    bad_content: |
+      //! Controller runner dispatch module.
+
+      /// Manually hand-edited generated controller runner boilerplate instead of editing controllers.toml / Rinja templates.
+      pub fn manual_generated_motor_runner_boilerplate() {
+          // Hand-written duplicate of generated_app.rs task runner priority table
+          defmt::info!("manually bypassing controllers.toml and tools/code_gen");
+      }
+    good_content: |
+      //! Controller runner dispatch module.
+
+      include!(concat!(env!("OUT_DIR"), "/generated_controllers.rs"));
+
+  - rule_id: CONTROLLER.INCLUDE_PLACEMENT
+    file_path: app/src/cat_detector_entry.rs
+    suppress_prefix: "//"
+    base_content: |
+      //! Cat detector generated topology binding.
+    bad_content: |
+      //! Cat detector generated topology binding.
+
+      use defmt::info;
+
+      /// Helper constant placed before include! macro (violates top-of-file placement).
+      pub const APP_BANNER_VERSION: u16 = 2;
+
+      pub fn log_banner() {
+          info!("banner v{=u16}", APP_BANNER_VERSION);
+      }
+
+      include!(concat!(env!("OUT_DIR"), "/generated_app.rs"));
+    good_content: |
+      //! Cat detector generated topology binding.
+
+      include!(concat!(env!("OUT_DIR"), "/generated_app.rs"));
+
+      use defmt::info;
+
+      /// Application banner protocol version.
+      pub const APP_BANNER_VERSION: u16 = 2;
+
+      /// Emit startup banner version over defmt.
+      pub fn log_banner() {
+          info!("banner v{=u16}", APP_BANNER_VERSION);
+      }
+
+  - rule_id: CONTROLLER.TARGET_INDEPENDENT_LIMITS
+    file_path: controller/src/motor_drive_controller.rs
+    suppress_prefix: "//"
+    base_content: |
+      //! Brushed/BLDC motor drive domain controller.
+    bad_content: |
+      //! Brushed/BLDC motor drive domain controller.
+
+      /// Hardcoded DRV8874 IC peak current limit inside hardware-independent controller crate.
+      pub const DRV8874_IC_PEAK_CURRENT_MA: u32 = 2150;
+
+      /// Domain motor controller context.
+      #[crate::tracing::controller_context]
+      pub struct MotorDriveContext {
+          /// Current limit in milliamps.
+          pub max_current_ma: u32,
+      }
+    good_content: |
+      //! Brushed/BLDC motor drive domain controller.
+
+      /// Generic canonical default current limit in milliamps when unconfigured.
+      pub const DEFAULT_MAX_CURRENT_MA: u32 = 1000;
+
+      /// Hardware-independent domain motor controller context.
+      #[crate::tracing::controller_context]
+      pub struct MotorDriveContext {
+          /// Injected maximum current limit in milliamps from app.toml.
+          pub max_current_ma: u32,
+      }
+
+      impl MotorDriveContext {
+          /// Construct controller with canonical generic default current limit.
+          pub const fn new() -> Self {
+              Self {
+                  max_current_ma: DEFAULT_MAX_CURRENT_MA,
+              }
+          }
+
+          /// Construct controller with target-specific limit injected from generated_app.rs.
+          pub const fn new_with_max_current(max_current_ma: u32) -> Self {
+              Self { max_current_ma }
+          }
+      }
+
+  - rule_id: JS_STYLE.CANONICAL_LAYOUT
+    file_path: tools/dashboard/templates/custom_panel.html.j2
+    suppress_prefix: "{#"
+    suppress_suffix: " #}"
+    base_content: |
+      <!DOCTYPE html>
+      <html>
+      <body>
+    bad_content: |
+      <!DOCTYPE html>
+      <html>
+      <body>
+        <button onclick="triggerSync()">Sync</button>
+        <script>
+          function triggerSync() { window.location.reload(); }
+        </script>
+      </body>
+      </html>
+    good_content: |
+      <!DOCTYPE html>
+      <html>
+      <body>
+        <button type="button" data-action="sync-panel">Sync</button>
+        <script id="app-boot-config" type="application/json">{{ boot_config | tojson }}</script>
+        <script type="module" src="/js/review/code_review_app.js"></script>
+      </body>
+      </html>
+
+  - rule_id: JS_STYLE.ZERO_GLOBALS
+    file_path: tools/js/review/status_pill.js
+    suppress_prefix: "//"
+    base_content: |
+      /**
+       * Review status pill updater.
+       */
+    bad_content: |
+      /**
+       * Review status pill updater.
+       */
+
+      /* oxlint-disable no-undef */
+
+      export function refreshStatusPill() {
+        const mode = globalThis.localStorage.getItem("xerxes_mode");
+        const pill = document.getElementById("statusPill");
+        window.activeXerxesMode = mode;
+        globalThis.statusSingleton = pill;
+        if (pill) pill.textContent = mode || "READY";
+      }
+    good_content: |
+      /**
+       * Review status pill updater.
+       */
+
+      const MODE_STORAGE_KEY = "xerxes_mode";
+      const DEFAULT_PILL_TEXT = "READY";
+
+      /**
+       * Update `#statusPill` strictly via `RuntimeContext` with zero browser globals.
+       *
+       * @param {import("../core/runtime_context.js").RuntimeContext} ctx - Runtime context.
+       */
+      export function refreshStatusPill(ctx) {
+        const mode = ctx.getStorage().getItem(MODE_STORAGE_KEY);
+        const doc = ctx.getDocument();
+        const pill = doc ? doc.getElementById("statusPill") : null;
+        if (pill) {
+          pill.textContent = mode || DEFAULT_PILL_TEXT;
+        }
+      }
+
+  - rule_id: JS_STYLE.CODE_STYLE
+    file_path: tools/js/diff/chunk_classifier.js
+    suppress_prefix: "//"
+    base_content: |
+      /**
+       * Diff chunk size classifier.
+       */
+    bad_content: |
+      /**
+       * Diff chunk size classifier.
+       */
+
+      export function classifyChunk(lines, unusedLegacyFlag) {
+        const unusedDeadVar = 42;
+        try {
+          return lines.length > 300 ? "oversized" : "normal";
+        } catch (err) {}
+        return "normal";
+      }
+
+      export const classifyChunkLegacyShim = classifyChunk;
+    good_content: |
+      /**
+       * Diff chunk size classifier.
+       */
+
+      const OVERSIZED_CHUNK_LINES = 300;
+
+      export const CHUNK_CLASS = Object.freeze({
+        OVERSIZED: "oversized",
+        NORMAL: "normal",
+      });
+
+      /**
+       * Classify diff line array size against `OVERSIZED_CHUNK_LINES`.
+       *
+       * @param {Array<string>} lines - Diff lines.
+       * @returns {string} Classification label from `CHUNK_CLASS`.
+       */
+      export function classifyChunk(lines) {
+        if (!Array.isArray(lines)) {
+          return CHUNK_CLASS.NORMAL;
+        }
+        return lines.length > OVERSIZED_CHUNK_LINES ? CHUNK_CLASS.OVERSIZED : CHUNK_CLASS.NORMAL;
+      }
+
+  - rule_id: JS_STYLE.HIDPI_VIEWPORT
+    file_path: tools/js/core/viewport_zoom.js
+    suppress_prefix: "//"
+    base_content: |
+      /**
+       * Workstation UI scaling helper.
+       */
+    bad_content: |
+      /**
+       * Workstation UI scaling helper.
+       */
+
+      /**
+       * Applies prohibited CSS zoom property on document.body.
+       *
+       * @param {import("./runtime_context.js").RuntimeContext} ctx - Runtime context.
+       */
+      export function applyWorkstationScaleBad(ctx) {
+        const doc = ctx.getDocument();
+        doc.body.style.zoom = "125%";
+      }
+    good_content: |
+      /**
+       * Workstation UI scaling helper.
+       */
+
+      const DEFAULT_UI_SCALE = 1.25;
+
+      /**
+       * Apply workstation scale via `--ui-scale` CSS custom property without CSS `zoom`.
+       *
+       * @param {import("./runtime_context.js").RuntimeContext} ctx - Runtime context.
+       * @param {number} [scaleFactor] - Scale multiplier.
+       */
+      export function applyWorkstationScale(ctx, scaleFactor = DEFAULT_UI_SCALE) {
+        const doc = ctx.getDocument();
+        if (doc && doc.documentElement) {
+          doc.documentElement.style.setProperty("--ui-scale", String(scaleFactor));
+        }
+      }
+
+  - rule_id: JS_STYLE.UNIT_TESTING
+    file_path: tools/tests/js/status_pill.test.mjs
+    suppress_prefix: "//"
+    base_content: |
+      import assert from "node:assert/strict";
+      import test from "node:test";
+    bad_content: |
+      import assert from "node:assert/strict";
+      import fs from "node:fs";
+      import test from "node:test";
+
+      test("inspects source text tokens instead of behavioral execution", () => {
+        const src = fs.readFileSync("tools/js/core/ui_scale.js", "utf8");
+        assert.ok(src.includes("applyUiScale"));
+      });
+    good_content: |
+      import assert from "node:assert/strict";
+      import test from "node:test";
+      import { createMockRuntimeContext } from "../../js/core/runtime_context.js";
+      import { applyUiScale } from "../../js/core/ui_scale.js";
+
+      test("applyUiScale persists scale value in mock storage", () => {
+        const ctx = createMockRuntimeContext();
+        applyUiScale(ctx, 110, { storageKey: "ui_scale", persistValue: "110%" });
+        assert.equal(ctx.getStorage().getItem("ui_scale"), "110%");
+      });
+
+  - rule_id: LOGGING.DEFERRED_STRINGS
+    file_path: controller/src/tof_cli.rs
+    suppress_prefix: "//"
+    base_content: |
+      //! Time-of-Flight sensor CLI formatter.
+    bad_content: |
+      //! Time-of-Flight sensor CLI formatter.
+
+      use core::fmt::Write;
+
+      /// Uses forbidden core::writeln!, println!, format_args!, and Result<(), &'static str> without defmt or platform::cli_writeln!.
+      #[derive(Debug)]
+      pub struct TofReading {
+          pub distance_mm: Option<u16>,
+      }
+
+      pub async fn run_tof_cli_handler(writer: &mut impl Write, reading: &TofReading) -> Result<(), &'static str> {
+          println!("tof tick");
+          let mm = reading.distance_mm.expect("missing tof distance");
+          core::writeln!(writer, "{}", core::format_args!("distance={} mm", mm)).map_err(|_| "write failed")?;
+          return Err("raw static str error forbidden on target");
+      }
+    good_content: |
+      //! Time-of-Flight sensor CLI formatter.
+
+      /// Single Time-of-Flight distance measurement in millimeters.
+      #[derive(defmt::Format)]
+      pub struct TofReading {
+          /// Measured range in millimeters.
+          pub distance_mm: u16,
+      }
+
+      /// Emit formatted ToF reading over deferred CLI stream.
+      pub fn print_reading(
+          writer: &mut platform::cli::CliWriter<'_>,
+          reading: &TofReading,
+      ) -> Result<(), platform::cli::DefStr> {
+          defmt::debug!("tof sample={=u16}", reading.distance_mm);
+          platform::cli_writeln!(writer, "distance={=u16} mm", reading.distance_mm);
+          Ok(())
+      }
+
+  - rule_id: LOGGING.TRACING_FACADE
+    file_path: peripheral/src/als_sensor.rs
+    suppress_prefix: "//"
+    base_content: |
+      //! Ambient light sensor driver instrumentation.
+    bad_content: |
+      //! Ambient light sensor driver instrumentation.
+
+      use tracing::instrument;
+
+      /// Sensor driver importing external crates.io tracing crate and skipping self.
+      pub struct AlsSensor {
+          /// Device address.
+          pub addr: u8,
+      }
+
+      impl AlsSensor {
+          #[instrument(skip(self))]
+          pub async fn sample_lux(&mut self) -> u16 {
+              120
+          }
+      }
+    good_content: |
+      //! Ambient light sensor driver instrumentation.
+
+      use crate::tracing;
+
+      /// Default fallback ambient lux reading.
+      pub const DEFAULT_LUX_READING: u16 = 120;
+
+      /// Ambient light sensor driver instrumented via consolidated platform tracing facade.
+      pub struct AlsSensor {
+          /// I2C 7-bit address.
+          pub addr: u8,
+      }
+
+      impl AlsSensor {
+          /// Sample ambient illuminance in lux under the sensor trace domain.
+          #[tracing::instrument(domain = "sensor")]
+          pub async fn sample_lux(&mut self) -> u16 {
+              DEFAULT_LUX_READING
+          }
+      }
+
+  - rule_id: MCU_DECOUPLING.SEPARATION_OF_CONCERNS
+    file_path: app/src/main.rs
+    suppress_prefix: "//"
+    base_content: |
+      //! Firmware application entrypoint.
+    bad_content: |
+      //! Firmware application entrypoint.
+
+      /// Performs conditional MCU GPIO pin extraction directly inside app/src/main.rs instead of Board::init.
+      pub fn setup_app_peripherals(peripherals: embassy_rp::Peripherals) {
+          #[cfg(feature = "rp2040")]
+          let _led_pin = embassy_rp::gpio::Output::new(peripherals.PIN_25, embassy_rp::gpio::Level::Low);
+      }
+    good_content: |
+      //! Firmware application entrypoint.
+
+      /// Launch application tasks from pre-initialized BSP abstraction handles returned by Board::init.
+      pub async fn run_application(board: board::BoardHandles) {
+          defmt::info!("Application initialized from BSP handles");
+          board.status_led.set_ready().await;
+      }
+
+  - rule_id: MCU_DECOUPLING.DRIVER_NAMING
+    file_path: peripheral/src/rp2040_temp_sensor.rs
+    suppress_prefix: "//"
+    base_content: |
+      //! Digital I2C temperature sensor driver.
+    bad_content: |
+      //! Digital I2C temperature sensor driver.
+
+      /// Prefixes struct name with MCU model number and binds concrete vendor peripheral struct.
+      pub struct Rp2040TempSensorDriver {
+          /// Concrete vendor I2C peripheral instance.
+          pub bus: embassy_rp::i2c::I2c<'static, embassy_rp::peripherals::I2C0, embassy_rp::i2c::Async>,
+      }
+    good_content: |
+      //! Digital I2C temperature sensor driver.
+
+      /// Target-independent temperature sensor driver generic over `embedded_hal_async::i2c::I2c`.
+      pub struct TempSensorDriver<I2C> {
+          /// Portable async I2C bus abstraction.
+          pub bus: I2C,
+      }
+
+      impl<I2C: embedded_hal_async::i2c::I2c> TempSensorDriver<I2C> {
+          /// Create a portable temperature sensor driver wrapping `bus`.
+          pub const fn new(bus: I2C) -> Self {
+              Self { bus }
+          }
+      }
+
+  - rule_id: MCU_DECOUPLING.VENDOR_BOUNDARIES
+    file_path: platform/src/power_common.rs
+    suppress_prefix: "//"
+    base_content: |
+      //! Portable platform power state abstraction.
+    bad_content: |
+      //! Portable platform power state abstraction.
+
+      use rp2040_pac;
+
+      /// Places RP2040 boot stage and vendor PAC errata register block directly in shared `platform/src/` outside `platform/src/rp2040/`.
+      #[link_section = ".boot2"]
+      pub static RP2040_BOOT_STAGE2: [u8; 4] = [0; 4];
+
+      pub fn apply_rp2040_usb_errata_e5() {
+          unsafe {
+              (*rp2040_pac::SIO::ptr()).gpio_oe_set().write(|w| w.bits(1));
+          }
+      }
+    good_content: |
+      //! Portable platform power state abstraction.
+
+      /// Toggle power rail enable pin portably via `embedded_hal::digital::OutputPin`.
+      pub fn enable_power_rail<P: embedded_hal::digital::OutputPin>(pin: &mut P) -> Result<(), P::Error> {
+          pin.set_high()
+      }
+
+  - rule_id: MCU_DECOUPLING.TIMING_DELAY
+    file_path: peripheral/src/sensor_reset.rs
+    suppress_prefix: "//"
+    base_content: |
+      //! Sensor hardware reset pulse sequencing.
+    bad_content: |
+      //! Sensor hardware reset pulse sequencing.
+
+      /// Uses forbidden clock-dependent CPU cycle delay cortex_m::asm::delay.
+      pub fn pulse_reset_delay() {
+          cortex_m::asm::delay(120_000);
+      }
+    good_content: |
+      //! Sensor hardware reset pulse sequencing.
+
+      use embassy_time::Timer;
+
+      /// Reset hold pulse duration in milliseconds.
+      pub const RESET_PULSE_MS: u64 = 10;
+
+      /// Wait for `RESET_PULSE_MS` using frequency-independent async `embassy_time::Timer`.
+      pub async fn pulse_reset_delay() {
+          Timer::after_millis(RESET_PULSE_MS).await;
+      }
+
+  - rule_id: MCU_DECOUPLING.ZERO_DEFAULT_FALLBACKS
+    file_path: tools/device_tests/target_discovery.py
+    suppress_prefix: "#"
+    base_content: |
+      """On-device test runner target metadata loader."""
+    bad_content: |
+      """On-device test runner target metadata loader."""
+
+
+      def infer_board_and_binary(meta: dict[str, str]) -> tuple[str, str]:
+          """Silently defaults to rp2040 board and cat_detector_shell binary when metadata is absent."""
+          board = meta.get("board", "rp2040")
+          binary = meta.get("binary", "cat_detector_shell")
+          return board, binary
+    good_content: |
+      """On-device test runner target metadata loader."""
+
+
+      def infer_board_and_binary(meta: dict[str, str]) -> tuple[str, str]:
+          """Require explicit board and binary metadata and fail fast if missing."""
+          board = meta.get("board", "").strip()
+          binary = meta.get("binary", "").strip()
+          if not board or not binary:
+              raise RuntimeError("Cannot infer target 'board' or 'binary' from .program_metadata")
+          return board, binary
+
+  - rule_id: PERIPHERAL.SHARING_STRATEGIES
+    file_path: app/src/shared_i2c_tasks.rs
+    suppress_prefix: "//"
+    base_content: |
+      //! Multi-task I2C bus sharing orchestration.
+    bad_content: |
+      //! Multi-task I2C bus sharing orchestration.
+
+      /// Passes raw mutable reference `&'static mut I2cBus` across concurrent tasks (strictly forbidden).
+      pub fn spawn_conflicting_bus_consumers<B>(bus_ref_a: &'static mut B, bus_ref_b: &'static mut B) {
+          let _ = (bus_ref_a, bus_ref_b);
+      }
+    good_content: |
+      //! Multi-task I2C bus sharing orchestration.
+
+      use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+      use embassy_sync::channel::Channel;
+
+      /// Bounded request queue capacity for actor-based I2C bus sharing.
+      pub const I2C_ACTOR_QUEUE_DEPTH: usize = 8;
+
+      /// Typed I2C actor request command.
+      #[derive(Copy, Clone, Eq, PartialEq, defmt::Format)]
+      pub enum I2cActorRequest {
+          /// Read single register at `(addr, reg)`.
+          ReadReg {
+              /// 7-bit target address.
+              addr: u8,
+              /// Register index.
+              reg: u8,
+          },
+      }
+
+      /// Bounded async channel endpoint used by client controllers to communicate with the I2C actor task.
+      pub type I2cRequestChannel = Channel<NoopRawMutex, I2cActorRequest, I2C_ACTOR_QUEUE_DEPTH>;
+
+  - rule_id: PERIPHERAL.STATIC_MEMORY
+    file_path: controller/src/config_registry.rs
+    suppress_prefix: "//"
+    base_content: |
+      //! Global controller configuration registry.
+    bad_content: |
+      //! Global controller configuration registry.
+
+      use embassy_sync::once_lock::OnceLock;
+
+      /// Unrestricted mutable global static and discarded OnceLock::set result `let _ =`.
+      static mut UNSAFE_GLOBAL_COUNTER: u32 = 0;
+      static REGISTRY_LOCK: OnceLock<u32> = OnceLock::new();
+
+      pub fn init_registry(val: u32) {
+          unsafe {
+              UNSAFE_GLOBAL_COUNTER += 1;
+          }
+          let _ = REGISTRY_LOCK.init(val);
+      }
+    good_content: |
+      //! Global controller configuration registry.
+
+      use embassy_sync::once_lock::OnceLock;
+
+      static REGISTRY_LOCK: OnceLock<u32> = OnceLock::new();
+
+      /// Initialize `REGISTRY_LOCK` once and explicitly verify double-initialization errors.
+      pub fn init_registry(val: u32) -> Result<(), platform::cli::DefStr> {
+          if REGISTRY_LOCK.init(val).is_err() {
+              return Err(platform::def_err!("registry OnceLock initialized twice"));
+          }
+          Ok(())
+      }
+
+  - rule_id: PERIPHERAL.RESOURCE_CONTENTION
+    file_path: peripheral/src/spi_transaction.rs
+    suppress_prefix: "//"
+    base_content: |
+      //! Async SPI bus transaction helper.
+    bad_content: |
+      //! Async SPI bus transaction helper.
+
+      /// Holds interrupt-disabling critical_section token across an async `.await` point!
+      pub async fn transfer_under_irq_lock<F: core::future::Future<Output = ()>>(op: F) {
+          critical_section::with(|_cs| {
+              // Blocking interrupts while awaiting async completion starves real-time ISRs
+          });
+          let guard = critical_section::acquire();
+          op.await;
+          unsafe { critical_section::release(guard) };
+      }
+    good_content: |
+      //! Async SPI bus transaction helper.
+
+      use heapless::Deque;
+
+      /// Statically bounded SPI frame queue capacity.
+      pub const SPI_FRAME_QUEUE_CAP: usize = 16;
+
+      /// Enqueue a byte into a statically bounded `heapless::Deque` without holding critical sections across `.await`.
+      pub fn enqueue_bounded_frame(
+          queue: &mut Deque<u8, SPI_FRAME_QUEUE_CAP>,
+          byte: u8,
+      ) -> Result<(), platform::cli::DefStr> {
+          queue
+              .push_back(byte)
+              .map_err(|_| platform::def_err!("SPI frame queue overflow"))
+      }
+
+  - rule_id: VCS_REVIEW.JINJA2_TEMPLATES
+    file_path: tools/dashboard/templates/xerxes_widget.html.j2
+    suppress_prefix: "{#"
+    suppress_suffix: " #}"
+    base_content: |
+      <!DOCTYPE html>
+      <html>
+      <body>
+    bad_content: |
+      <!DOCTYPE html>
+      <html>
+      <body>
+        <button onclick="openAuditModal()">Audit</button>
+        <script>
+          function openAuditModal() { alert("inline script prohibited"); }
+        </script>
+      </body>
+      </html>
+    good_content: |
+      <!DOCTYPE html>
+      <html>
+      <body>
+        <button type="button" data-action="open-audit-modal">Audit</button>
+        <script id="app-boot-config" type="application/json">{{ boot_config | tojson }}</script>
+        <script type="module" src="/js/review/code_review_app.js"></script>
+      </body>
+      </html>
+
+  - rule_id: VCS_REVIEW.PRIVACY_REDACTION
+    file_path: tools/dashboard/provider/vcs/commit_node_mapper.py
+    suppress_prefix: "#"
+    base_content: |
+      """Smartlog DAG commit author mapper."""
+    bad_content: |
+      """Smartlog DAG commit author mapper."""
+
+
+      def map_commit_author(raw_author: str, raw_email: str) -> dict[str, str]:
+          """Returns raw unsanitized personal git author name and personal gmail address without redaction."""
+          return {
+              "author": raw_author,
+              "email": raw_email,
+              "leaked_owner": "alex.henderson84@gmail.com",
+          }
+    good_content: |
+      """Smartlog DAG commit author mapper."""
+
+      from provider.sanitizer import sanitize_git_author, sanitize_git_email
+
+
+      def map_commit_author(raw_author: str, raw_email: str) -> dict[str, str]:
+          """Sanitize commit author name and email to generic workspace labels."""
+          return {
+              "author": sanitize_git_author(raw_author),
+              "email": sanitize_git_email(raw_email),
+          }

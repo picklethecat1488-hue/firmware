@@ -79,7 +79,7 @@ jobs:
       - name: Run Pytest
         shell: bash -el {0}
         run: |
-          pytest tools/validation/tests tools/tests/test_device_harness.py tools/tests/test_ci_workflows.py --junitxml=python_test_report.xml
+          pytest tools/validation/tests tools/tests/test_device_harness.py tools/tests/test_ci_workflows.py tools/tests/test_doc_bot_compatibility.py tools/tests/test_bot_review.py --junitxml=python_test_report.xml
 
       - name: Upload Python Test Report
         if: always()
@@ -87,6 +87,35 @@ jobs:
         with:
           name: nightly-python-test-reports
           path: python_test_report.xml
+
+  bot-rule-compliance:
+    name: XERXES Per-Rule Compliance Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Miniconda
+        uses: conda-incubator/setup-miniconda@v3
+        with:
+          activate-environment: firmware-env
+          environment-file: environment.yml
+          auto-activate-base: false
+
+      - name: Cache Offline Bot Review GGUF Model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/forge_bot_review/models
+          key: gguf-qwen2.5-coder-3b-724fb256bec1ff06
+          save-always: true
+
+      - name: Run XERXES Documentation & Per-Rule LLM Compliance Tests
+        shell: bash -el {0}
+        run: |
+          python tools/bot_review.py prefetch
+          pytest tools/tests/test_doc_bot_compatibility.py
+          pytest --timeout=900 -m "slow" tools/tests/test_bot_review_rules_slow.py
 
   build-host-tools:
     name: Build Host Tools for ${{ matrix.os }}

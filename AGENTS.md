@@ -7,6 +7,7 @@ Before finalizing any task, committing changes, or proposing modifications to th
 ```
 
 ## Validation Guidelines
+<!-- bot-review: workflow-only -->
 1. **Execution**: Always run `./tools/verify.py` from the repository root. Heavy test suites, linters, and verification runs may also be offloaded to the `anvil` cloud server via `tools/anvil verify` or `tools/anvil pytest` to conserve local compute.
 2. **Outcome Verification**: Confirm the script exits successfully and outputs `Verification PASSED`.
 3. **Resolution**: If any component fails (such as Cargo tests, Python tests, formatting, or firmware builds), you must address the failure and re-run `./tools/verify.py` until it passes before concluding your work.
@@ -17,6 +18,7 @@ Before finalizing any task, committing changes, or proposing modifications to th
 ---
 
 ## Remote Cloud Server (`anvil`)
+<!-- bot-review: workflow-only -->
 
 For resource-intensive workloads, parameter sweeps, long-running test suites, simulation analysis, and remote verification, cloud execution is available via Vast.ai instances orchestrated by `tools/anvil`:
 
@@ -41,6 +43,7 @@ Host anvil
 ## Core Architecture & Code Invariants
 
 ### 1. Test Isolation & Regression Unit Testing
+<!-- bot-review: id=AGENTS.TEST_ISOLATION -->
 * Unit tests MUST be completely isolated from implementation code. Do NOT mix unit tests inside implementation files.
 * Place all unit and integration tests in a `tests/` subdirectory at the crate root level (e.g., `model/tests/state_machine_tests.rs`) for Rust crates, in `tools/tests/` for host Python utilities, and in `tools/tests/js/` (`*.test.mjs`, executed in parallel via `node --test --test-concurrency=<WORKERS>`) for JavaScript ES modules.
 * New unit and integration tests should be added when code is updated, including coverage for happy and sad cases. Mock structures used for testing and validation should be placed in separate listings.
@@ -51,17 +54,20 @@ Host anvil
 * **Omit Tests When Invariant Cannot Be Unit Tested**: If it is not possible to unit test a regression fix (e.g. physical hardware timing, motor cogging, or electrical inertia that cannot be captured in a mock without false precision) and existing test suites already verify logical invariants, omit adding an artificial regression test rather than introducing a meaningless test that merely duplicates arithmetic or wraps other tests.
 
 ### 2. Firmware Target Compatibility Mandate
+<!-- bot-review: id=AGENTS.FIRMWARE_TARGET_COMPATIBILITY -->
 * **Universal Target Compatibility**: Unless duly noted, any firmware code should apply to all firmware targets in the repository.
 * **Decoupled Architecture**: Avoid target-specific lock-in in core libraries, drivers, data models, state machines, and domain controllers. Peripheral and hardware specifics must be decoupled through `embedded-hal` trait interfaces and Board Support Package (BSP) abstractions so code is universally portable across all supported boards.
 * **Zero Default Chip, Target, Board, or Binary Fallbacks**: Never fall back to a default chip (e.g., `rp2040`), ARM target triple (e.g., `thumbv6m-none-eabi`), board type, or binary name in device code, BSPs, code generators, or host/test tooling. Declare per-binary hardware metadata explicitly in `app/Cargo.toml` (`[package.metadata.binaries.<bin>]`) and `board/board.toml`, resolve Cargo's single build output directory via `cargo metadata`, and fail explicitly when target or chip identity cannot be inferred.
 
 ### 3. Strict Code Cleanliness & Hygiene
+<!-- bot-review: id=AGENTS.STRICT_CODE_CLEANLINESS -->
 * **No Dead Code**: Unused code, dangling functions, dead branches, and parameters that do not affect execution must be removed from the repository.
 * **No Backward Compatibility Shims**: Do NOT introduce, retain, or propose backward compatibility shims, aliases, legacy wrappers, deprecated fallbacks, or obsolete re-exports. Update callers, imports, and tests directly to canonical current names and purge obsolete identifiers completely.
 * **Parameter & Signature Hygiene**: When modifying, refactoring, or simplifying functions, subroutines, or methods, any parameters that become unused MUST be immediately pruned from both the function signature and all caller invocations with each change.
 * **Error Handling Guardrails**: Use explicit bounds checking and validation rather than generic catch-all patterns. In Python, do NOT use `try/except` structures in core computation or logic paths except to guard I/O operations (filesystem, network, database); never silently ignore errors with `try/except/pass` blocks. In Rust, propagate errors via `Result` and handle failure variants explicitly.
 
 ### 4. Documentation, JavaScript Zero-Globals & Lint Style
+<!-- bot-review: id=AGENTS.DOCUMENTATION_JS_STYLE -->
 * Code documentation MUST be comprehensive. Always write clear docstrings (using `///` in Rust, PEP-257 docstrings in Python, and JSDoc `/** ... */` docstrings in JavaScript) for all newly defined or modified structs, classes, enums, public methods, public functions, and struct fields.
 * **JavaScript Canonical Root & Strict Zero-Globals Rule**: All browser ES modules and static assets for `tools/forge.py` and `tools/host.py` reside under the single canonical directory [tools/js/](tools/js/). Jinja2 workstation templates (`.html.j2`) must contain zero inline executable `<script>` blocks and zero inline `on*="..."` HTML attributes, passing server state solely via `<script id="app-boot-config" type="application/json">`. Only `tools/js/core/runtime_context.js` may touch `globalThis` (`getRuntimeContext()` / `createMockRuntimeContext()`); feature and modifiable vendor modules must never access `window`, `document`, `localStorage`, `fetch`, or `requestAnimationFrame` directly, nor attach globals onto `window.*`. Never use CSS `zoom` on `html`/`body` (use `--ui-scale` custom properties).
 * **Strongly Typed Enums & Newtypes**: Prefer defining strongly typed Rust enums (`#[derive(Copy, Clone, Eq, PartialEq, defmt::Format)] enum State { ... }`) or newtypes over passing raw primitive literals directly for state identifiers, command opcodes, lifecycle statuses, or category modes. In host Python utilities, subclass `str` and `Enum`; in JavaScript, use `Object.freeze({ ... })`.
@@ -71,16 +77,19 @@ Host anvil
 * **Markdown Preview Asset Location**: All markdown preview galleries, rendered frame previews, inspection figures, and simulation snapshots intended for visual evaluation MUST be placed inside the workspace under `recordings/previews/` using relative image paths to ensure compatibility with VS Code Markdown Preview security sandbox restrictions.
 
 ### 5. Personal Privacy & Identity Redaction
+<!-- bot-review: id=AGENTS.PERSONAL_PRIVACY -->
 * **Zero Personal Name & Email Leaks**: The user's personal real name, local usernames, and personal email addresses MUST NEVER be leaked into git-tracked files, code comments, documentation guides, bug reports, or code review summaries. Use generic placeholders like `[Customer Name]`, `<username>`, or `User`.
 * **VCS Engine & UI Sanitization**: Git interaction layers (`GitEngine`), smartlog DAG generation, commit inspect APIs, and VCS web workstation views (`code_review.html.j2`, `diff_view.html.j2`) MUST automatically sanitize commit authors and email addresses (e.g. historical user handles and personal email domains) to `User` and `user@workspace`.
 
 ### 6. Fast Search & Tooling Hygiene
+<!-- bot-review: workflow-only -->
 * **Silver Searcher (`ag`) Mandate**: For file, text, and code symbol searches across the codebase, always use The Silver Searcher (`ag`) instead of recursive `grep -rn` or unbounded `find .`. `ag` automatically respects `.gitignore` rules, ignores `target/` and build artifacts, and executes synchronously without spawning long-running background tasks.
 * **Host Output & Probe Log File Redirection**: `tools/host.py` automatically separates host and target streams into dedicated log files under `target/logs/` (`host_daemon.log`, `host_debug.log`, `target_defmt.log`, `target_cli.log`, `host_fs.log`; inspectable via `python tools/host.py logs --stream <stream> --lines <N>`). When invoking standalone `host_debug serve`, `host_cli`, or `arm-none-eabi-gdb` diagnostic commands, always forward verbose probe/RTT/GDB output to a log file (`--log-file <path>`, e.g. `target/logs/host_debug.log` or `/tmp/rp2040.log`) instead of streaming raw multi-kilobyte probe output or target ASCII banners to stdout/stderr, and inspect exit codes plus bounded line slices (`StartLine`/`EndLine` or `python tools/host.py logs --lines 40`).
 
 ---
 
 ## Workflow & Issue Tracking Principles
+<!-- bot-review: workflow-only -->
 
 ### 1. Work Tracking & Task Management
 * **Task List (`TODO.md`)**: Maintain and track planned tasks, active implementation steps, outstanding engineering checklist items, and completed work in `TODO.md` in the workspace root. Keep checklist items updated (`[ ]` -> `[x]`) as subtasks progress.
@@ -118,6 +127,7 @@ Host anvil
 ---
 
 ## Modular Subsystem & Domain Architecture Guides
+<!-- bot-review: workflow-only -->
 
 To minimize global context overhead and prevent unnecessary token burn, domain- and subsystem-specific architectural mandates are maintained in dedicated reference documents under `docs/`:
 
