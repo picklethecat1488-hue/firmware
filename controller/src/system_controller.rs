@@ -15,7 +15,6 @@ use platform::system_feature::FeatureList;
 pub type ThermalUpdateReceiver<MutexRaw, const N: usize = 4> =
     embassy_sync::channel::Receiver<'static, MutexRaw, ThermalUpdateAction, N>;
 
-use core::fmt::Write as _;
 use embassy_sync::blocking_mutex::raw::RawMutex;
 use platform::{
     select_branch_with_timeout, subcommand_enum, transition_thermal_update, BatteryUpdateAction,
@@ -56,6 +55,7 @@ pub enum SystemCommand {
     BatteryAction(BatteryUpdateAction),
 }
 
+#[cfg(not(all(target_arch = "arm", target_os = "none")))]
 impl core::fmt::Debug for SystemCommand {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -80,18 +80,7 @@ impl core::fmt::Debug for SystemCommand {
                 .field("from", from)
                 .field("to", to)
                 .finish(),
-            Self::BatteryAction(_a) => {
-                #[cfg(not(all(target_arch = "arm", target_os = "none")))]
-                {
-                    f.debug_tuple("BatteryAction").field(_a).finish()
-                }
-                #[cfg(all(target_arch = "arm", target_os = "none"))]
-                {
-                    f.debug_tuple("BatteryAction")
-                        .field(&"BatteryUpdateAction")
-                        .finish()
-                }
-            }
+            Self::BatteryAction(a) => f.debug_tuple("BatteryAction").field(a).finish(),
         }
     }
 }
@@ -204,7 +193,7 @@ impl<MutexRaw: RawMutex + 'static, F: SystemFeatureSet<MutexRaw, N>, const N: us
             .set_boot_trap_mask(BootTrapMask::from_raw(default_mask))
             .is_err()
         {
-            panic!("invalid default boot trap mask");
+            platform::target_panic!("invalid default boot trap mask");
         }
 
         let mut ctrl = Self {
@@ -224,11 +213,10 @@ impl<MutexRaw: RawMutex + 'static, F: SystemFeatureSet<MutexRaw, N>, const N: us
     fn log_boot_trap_cleared(&self, _cleared: BootTrapReason) {
         #[cfg(all(target_arch = "arm", target_os = "none"))]
         {
-            let cleared_str = match _cleared {
-                BootTrapReason::Battery => "Battery",
-                BootTrapReason::Thermal => "Thermal",
-            };
-            defmt::info!("cleared boot trap: {}", cleared_str);
+            match _cleared {
+                BootTrapReason::Battery => defmt::info!("cleared boot trap: Battery"),
+                BootTrapReason::Thermal => defmt::info!("cleared boot trap: Thermal"),
+            }
             if self.power_manager.is_boot_trapped() {
                 self.log_active_boot_traps();
             } else {
@@ -404,17 +392,20 @@ impl<MutexRaw: RawMutex + 'static, F: SystemFeatureSet<MutexRaw, N>, const N: us
                     &model::telemetry::TelemetryRecord::Gesture(gesture),
                 );
                 #[cfg(all(target_arch = "arm", target_os = "none"))]
-                {
-                    let gest_str = match gesture {
-                        Gesture::DualLongPress(_) => "DualLongPress",
-                        Gesture::SingleTap(_) => "SingleTap",
-                        Gesture::DoubleTap(_) => "DoubleTap",
-                        Gesture::SwipeForward(_) => "SwipeForward",
-                        Gesture::SwipeBack(_) => "SwipeBack",
-                        Gesture::LongPress(_) => "LongPress",
-                        Gesture::ExtraLongPress(_) => "ExtraLongPress",
-                    };
-                    defmt::info!("Gesture input detected: {}", gest_str);
+                match gesture {
+                    Gesture::DualLongPress(_) => {
+                        defmt::info!("Gesture input detected: DualLongPress")
+                    }
+                    Gesture::SingleTap(_) => defmt::info!("Gesture input detected: SingleTap"),
+                    Gesture::DoubleTap(_) => defmt::info!("Gesture input detected: DoubleTap"),
+                    Gesture::SwipeForward(_) => {
+                        defmt::info!("Gesture input detected: SwipeForward")
+                    }
+                    Gesture::SwipeBack(_) => defmt::info!("Gesture input detected: SwipeBack"),
+                    Gesture::LongPress(_) => defmt::info!("Gesture input detected: LongPress"),
+                    Gesture::ExtraLongPress(_) => {
+                        defmt::info!("Gesture input detected: ExtraLongPress")
+                    }
                 }
                 let current_status = self.power_manager.status();
                 self.feature_set
@@ -442,19 +433,7 @@ impl<MutexRaw: RawMutex + 'static, F: SystemFeatureSet<MutexRaw, N>, const N: us
             }
             SystemCommand::StateChanged { from, to } => {
                 #[cfg(all(target_arch = "arm", target_os = "none"))]
-                {
-                    let from_str = match from {
-                        SystemStatus::PowerDown => "PowerDown",
-                        SystemStatus::Active => "Active",
-                        SystemStatus::Sleep => "Sleep",
-                    };
-                    let to_str = match to {
-                        SystemStatus::PowerDown => "PowerDown",
-                        SystemStatus::Active => "Active",
-                        SystemStatus::Sleep => "Sleep",
-                    };
-                    defmt::info!("State transition: {} -> {}", from_str, to_str);
-                }
+                defmt::info!("State transition: {} -> {}", from, to);
                 if to == SystemStatus::Active {
                     self.power_manager.reset_on_wake();
                 }
@@ -519,15 +498,15 @@ impl<MutexRaw: RawMutex + 'static, F: SystemFeatureSet<MutexRaw, N>, const N: us
         #[cfg(all(target_arch = "arm", target_os = "none"))]
         {
             let mask = self.power_manager.boot_trap_mask();
-            let mut battery = "";
-            let mut thermal = "";
-            if mask.has(BootTrapReason::Battery) {
-                battery = " Battery";
+            match (
+                mask.has(BootTrapReason::Battery),
+                mask.has(BootTrapReason::Thermal),
+            ) {
+                (true, true) => defmt::info!("boot blocked by traps: Battery Thermal"),
+                (true, false) => defmt::info!("boot blocked by traps: Battery"),
+                (false, true) => defmt::info!("boot blocked by traps: Thermal"),
+                (false, false) => {}
             }
-            if mask.has(BootTrapReason::Thermal) {
-                thermal = " Thermal";
-            }
-            defmt::info!("boot blocked by traps:{}{}", battery, thermal);
         }
     }
 
@@ -652,19 +631,19 @@ pub async fn handle_system_cli<
     resolver: &impl crate::ShellDeviceResolver<C>,
     subcommand: Option<SystemSubcommand>,
     writer: &mut embedded_cli::writer::Writer<'_, W, E>,
-) -> Result<(), &'static str> {
-    let cmd = subcommand.ok_or("Missing system subcommand")?;
+) -> Result<(), platform::cli::DefStr> {
+    let cmd = subcommand.ok_or(platform::def_str!("Missing system subcommand"))?;
 
     match cmd {
         SystemSubcommand::Activity => {
             let mut system_ctrl = resolver.resolve_system_ctrl(None);
             if let Ok(ref mut ctrl) = system_ctrl {
                 ctrl.record_activity()
-                    .map_err(|_| "Failed to record system activity")?;
-                let _ = core::writeln!(writer, "System activity recorded.");
+                    .map_err(|_| platform::def_str!("Failed to record system activity"))?;
+                platform::cli_writeln!(writer, "System activity recorded.");
                 Ok(())
             } else {
-                let _ = core::writeln!(
+                platform::cli_writeln!(
                     writer,
                     "System controller not registered; activity ignored."
                 );

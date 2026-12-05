@@ -1,6 +1,208 @@
-//! Shared CLI utilities and helper macros.
+//! Shared CLI utilities, deferred `.defmt` string handles (`DefStr`), and helper macros.
 
-/// Helper macro to generate CLI subcommand enums and implement FromArgument.
+/// Deferred firmware string reference.
+///
+/// When compiled for bare-metal ARM targets with the default `deferred-strings` feature enabled,
+/// `DefStr` wraps a 16-bit `defmt::Str` symbol index stored in the unallocated `.defmt` `0 (INFO)`
+/// section of the `.elf` file (`0` bytes in target `.rodata`). When `deferred-strings` is disabled
+/// (`--no-default-features` bringup fallback) or on host targets, `DefStr` wraps `&'static str`.
+#[derive(Copy, Clone)]
+#[cfg_attr(
+    not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")),
+    derive(PartialEq, Eq)
+)]
+#[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+pub struct DefStr(
+    #[cfg(all(target_arch = "arm", target_os = "none", feature = "deferred-strings"))]
+    pub  defmt::Str,
+    #[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
+    pub  &'static str,
+);
+
+impl DefStr {
+    /// Construct a [`DefStr`] from an interned `defmt::Str` index on bare-metal targets.
+    #[cfg(all(target_arch = "arm", target_os = "none", feature = "deferred-strings"))]
+    #[inline]
+    pub const fn from_interned(interned: defmt::Str) -> Self {
+        Self(interned)
+    }
+
+    /// Construct a [`DefStr`] from a static UTF-8 string slice in host or fallback builds.
+    #[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
+    #[inline]
+    pub const fn from_static(text: &'static str) -> Self {
+        Self(text)
+    }
+
+    /// Return the underlying `&'static str` in host or `--no-default-features` fallback builds.
+    #[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
+    #[inline]
+    pub const fn as_str(&self) -> &'static str {
+        self.0
+    }
+}
+
+#[cfg(all(target_arch = "arm", target_os = "none", feature = "deferred-strings"))]
+impl defmt::Format for DefStr {
+    fn format(&self, fmt: defmt::Formatter) {
+        defmt::write!(fmt, "{=istr}", self.0);
+    }
+}
+
+#[cfg(all(
+    target_arch = "arm",
+    target_os = "none",
+    not(feature = "deferred-strings")
+))]
+impl defmt::Format for DefStr {
+    fn format(&self, fmt: defmt::Formatter) {
+        defmt::write!(fmt, "{=str}", self.0);
+    }
+}
+
+#[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
+impl core::fmt::Display for DefStr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+#[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
+impl AsRef<str> for DefStr {
+    fn as_ref(&self) -> &str {
+        self.0
+    }
+}
+
+#[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
+impl core::ops::Deref for DefStr {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+#[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
+impl PartialEq<&str> for DefStr {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+/// Wrapper for dynamic runtime UTF-8 slices (such as flash directory filenames in `fs ls`)
+/// that streams raw `{=str}` bytes over `defmt` on target without `core::fmt`.
+#[derive(Copy, Clone)]
+#[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+pub struct RuntimeStr<'a>(pub &'a str);
+
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+impl<'a> defmt::Format for RuntimeStr<'a> {
+    fn format(&self, fmt: defmt::Formatter) {
+        defmt::write!(fmt, "{=str}", self.0);
+    }
+}
+
+#[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
+impl<'a> core::fmt::Display for RuntimeStr<'a> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+/// Intern a static string literal into `.defmt` (`DefStr`) when `deferred-strings` is active.
+#[cfg(all(target_arch = "arm", target_os = "none", feature = "deferred-strings"))]
+#[macro_export]
+macro_rules! def_str {
+    ($lit:literal) => {
+        $crate::cli::DefStr::from_interned($crate::defmt::intern!($lit))
+    };
+}
+
+/// Wrap `&'static str` into [`DefStr`] in host or `--no-default-features` fallback builds.
+#[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
+#[macro_export]
+macro_rules! def_str {
+    ($lit:literal) => {
+        $crate::cli::DefStr::from_static($lit)
+    };
+}
+
+/// Return `Err(def_str!($lit))` without embedding `$lit` in target `.rodata` under `deferred-strings`.
+#[macro_export]
+macro_rules! def_err {
+    ($lit:literal) => {
+        ::core::result::Result::Err($crate::def_str!($lit))
+    };
+}
+
+/// Panic with a deferred `.defmt` format string under `arm + none + deferred-strings`.
+#[cfg(all(target_arch = "arm", target_os = "none", feature = "deferred-strings"))]
+#[macro_export]
+macro_rules! target_panic {
+    ($fmt:literal $(, $arg:expr)* $(,)?) => {
+        $crate::defmt::panic!($fmt $(, $arg)*)
+    };
+}
+
+/// Fall back to `core::panic!` on host test builds and `--no-default-features` bringup builds.
+#[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
+#[macro_export]
+macro_rules! target_panic {
+    ($fmt:literal $(, $arg:expr)* $(,)?) => {
+        core::panic!($fmt $(, $arg)*)
+    };
+}
+
+/// Emit a formatted CLI output line via `defmt::println!` (`level == None`) under `deferred-strings`.
+#[cfg(all(target_arch = "arm", target_os = "none", feature = "deferred-strings"))]
+#[macro_export]
+macro_rules! cli_writeln {
+    ($writer:expr $(,)?) => {{
+        let _ = &$writer;
+        $crate::defmt::println!("");
+    }};
+    ($writer:expr, $fmt:literal $(, $arg:expr)* $(,)?) => {{
+        let _ = &$writer;
+        $crate::defmt::println!($fmt $(, $arg)*);
+    }};
+}
+
+/// Emit a formatted CLI output line directly to `$writer` on host or `--no-default-features` builds.
+#[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
+#[macro_export]
+macro_rules! cli_writeln {
+    ($writer:expr $(,)?) => {{
+        use core::fmt::Write as _;
+        let _ = core::writeln!($writer);
+    }};
+    ($writer:expr, $fmt:literal $(, $arg:expr)* $(,)?) => {{
+        use core::fmt::Write as _;
+        let _ = core::writeln!($writer, $fmt $(, $arg)*);
+    }};
+}
+
+/// Internal helper returning `""` for `FromArgumentError::expected` under `deferred-strings`.
+#[doc(hidden)]
+#[cfg(all(target_arch = "arm", target_os = "none", feature = "deferred-strings"))]
+#[macro_export]
+macro_rules! __subcommand_expected_str {
+    ($err_msg:literal) => {
+        ""
+    };
+}
+
+/// Internal helper preserving `$err_msg` for `FromArgumentError::expected` on host / fallback builds.
+#[doc(hidden)]
+#[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
+#[macro_export]
+macro_rules! __subcommand_expected_str {
+    ($err_msg:literal) => {
+        $err_msg
+    };
+}
+
+/// Helper macro to generate CLI subcommand enums and implement `FromArgument`.
 #[macro_export]
 macro_rules! subcommand_enum {
     (
@@ -14,7 +216,9 @@ macro_rules! subcommand_enum {
         $err_msg:literal
     ) => {
         $(#[$meta])*
-        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+        #[cfg_attr(all(target_arch = "arm", target_os = "none"), derive($crate::defmt::Format))]
         $vis enum $name {
             $($(#[$vmeta])* $variant,)*
         }
@@ -28,7 +232,7 @@ macro_rules! subcommand_enum {
                 )*
                 Err($crate::embedded_cli::arguments::FromArgumentError {
                     value: arg,
-                    expected: $err_msg,
+                    expected: $crate::__subcommand_expected_str!($err_msg),
                 })
             }
         }
@@ -44,16 +248,16 @@ macro_rules! subcommand_enum {
 
 /// Parses a boolean parameter from a string argument.
 ///
-/// Supports "on", "off", "true", "false", "1", "0" (case-insensitive).
+/// Supports `"on"`, `"off"`, `"true"`, `"false"`, `"1"`, `"0"` (case-insensitive).
 ///
 /// # Errors
-/// Returns an error message string if the input string cannot be parsed as a boolean.
-pub fn parse_bool_arg(arg: &str) -> Result<bool, &'static str> {
+/// Returns a [`DefStr`] error if the input string cannot be parsed as a boolean.
+pub fn parse_bool_arg(arg: &str) -> Result<bool, DefStr> {
     if arg.eq_ignore_ascii_case("on") || arg.eq_ignore_ascii_case("true") || arg == "1" {
         Ok(true)
     } else if arg.eq_ignore_ascii_case("off") || arg.eq_ignore_ascii_case("false") || arg == "0" {
         Ok(false)
     } else {
-        Err("Expected 'on', 'off', 'true', 'false', '1', or '0'")
+        crate::def_err!("Expected 'on', 'off', 'true', 'false', '1', or '0'")
     }
 }

@@ -35,9 +35,11 @@ async fn bootstrap_task(spawner: Spawner, p: embassy_rp::Peripherals) {
     let mut board = app::Board::init(p).await;
     let peripherals = board.take_peripherals();
     if app::BOARD.set(board).is_err() {
-        panic!("Failed to set BOARD static");
+        platform::target_panic!("Failed to set BOARD static");
     }
-    let board_ref = app::BOARD.get().unwrap();
+    let Some(board_ref) = app::BOARD.get() else {
+        platform::target_panic!("BOARD static not initialized");
+    };
     let mut controllers = app::init_controllers(board_ref, peripherals).await;
 
     // Route defmt logs to RTT
@@ -135,7 +137,9 @@ fn main() -> ! {
 
     let spawner_c0 = app::spawner_core0();
 
-    spawner_c0.spawn(bootstrap_task(spawner_c0, p)).unwrap();
+    if spawner_c0.spawn(bootstrap_task(spawner_c0, p)).is_err() {
+        platform::target_panic!("Failed to spawn bootstrap task");
+    }
     app::run_executor(platform::types::CpuId::Core0);
 }
 

@@ -409,8 +409,7 @@ macro_rules! run_rtt_shell_loop {
                 if let Err(err) = $proc.controller.execute_pending(&mut writer).await {
                     let _ = $cli.set_prompt($prompt);
                     let _ = $cli.write(|cli_writer| {
-                        use core::fmt::Write as _;
-                        let _ = core::writeln!(cli_writer, "Command failed: {}", err);
+                        $crate::cli_writeln!(cli_writer, "Command failed: {}", err);
                         Ok::<(), core::convert::Infallible>(())
                     });
                 } else {
