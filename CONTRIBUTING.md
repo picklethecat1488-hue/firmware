@@ -316,10 +316,10 @@ All target binaries (`*_shell.rs`, `*_app.rs`) reside in the unified `app` crate
 4. **Create & Register the Binary Entrypoint (`app/Cargo.toml` & `app/src/<name>_shell.rs`)**:
    - Register a unique `[[bin]]` entry in [`app/Cargo.toml`](app/Cargo.toml) (workspace binary names must be globally unique, enforced by `tools/build/build_firmware.sh`).
    - Structure shell binaries cleanly after [`app/src/cat_detector_shell.rs`](app/src/cat_detector_shell.rs) and [`app/src/carrier_board_shell.rs`](app/src/carrier_board_shell.rs):
-     - Emit `.program_metadata` via `board::<board>::emit_project_metadata!();` (never hardcode flash addresses inline in binaries).
+     - Emit `.program_metadata` and `.program_metadata_elf` via `board::<board>::emit_project_metadata!();` (never hardcode flash addresses inline in binaries).
      - Wire `#[panic_handler]` to `app::handle_panic(info)`.
      - Declare CLI command dispatchers via `controller::declare_active_shell_commands!`.
-     - Use `#[embassy_executor::main] async fn main(spawner: Spawner)` to run `app::Board::init().await`, construct `CliBuilder` over `platform::rtt::RttTxWriter`, print the startup banner, call `core_monitor::init_core(...)`, bind `app::declare_shell_pointers!(...)`, and enter `platform::run_rtt_shell_loop!`.
+     - Use `#[embassy_executor::main] async fn main(spawner: Spawner)` to call `board::<board>::init_wire_runtime();`, set `::wire::set_boot_state(::wire::TargetBootState::Booting)`, run `app::Board::init().await`, construct `CliBuilder` over `::wire::WireCliWriter`, print the startup banner, call `app::Board::init_core0_monitor(Some(spawner), false);`, bind `app::declare_shell_pointers!(...)`, and enter `::wire::run_shell_loop!` (or `::wire::run_control_loop().await` for non-shell production apps).
    - Declare `[package.metadata.binaries.<name>_shell]` (`board`, `chip`, `target`) in [`app/Cargo.toml`](app/Cargo.toml) so `tools/host.py` and `@device_test(target_binary="<name>_shell")` discover, compile, and flash it automatically without fallbacks.
 
 ### Running Tests

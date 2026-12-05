@@ -36,6 +36,16 @@ pub struct CliArg {
 }
 
 impl CliArg {
+    pub fn padded_help_line(&self) -> String {
+        let label = match (self.short_flag, self.long_flag.as_deref()) {
+            (Some(s), Some(l)) => format!("-{}, --{}", s, l),
+            (Some(s), None) => format!("-{}", s),
+            (None, Some(l)) => format!("--{}", l),
+            (None, None) => format!("<{}>", self.name),
+        };
+        format!("  {:<18} {}", label, self.help)
+    }
+
     pub fn string_capacity(&self) -> usize {
         let base_len = self.parse_capacity_from_help().unwrap_or_else(|| {
             if self.name.contains("partition") {
@@ -109,6 +119,12 @@ fn resolve_crate_path(custom: &str) -> String {
 pub struct SubcommandInfo {
     pub name: String,
     pub doc: String,
+}
+
+impl SubcommandInfo {
+    pub fn padded_help_line(&self) -> String {
+        format!("  {:<15} {}", self.name, self.doc)
+    }
 }
 
 fn scan_items(
@@ -299,6 +315,30 @@ impl CliCommand {
             .last()
             .unwrap_or(&self.subcommand_type);
         subcommands_map.get(enum_name).cloned().unwrap_or_default()
+    }
+
+    pub fn padded_summary_line(
+        &self,
+        subcommands_map: &std::collections::HashMap<String, Vec<SubcommandInfo>>,
+    ) -> String {
+        format!(
+            "  {:<15} {}",
+            self.cmd_name,
+            self.help_string(subcommands_map)
+        )
+    }
+
+    pub fn usage_line(&self) -> String {
+        let mut line = format!("Usage: {} [SUBCOMMAND]", self.cmd_name);
+        for arg in self.args_slice() {
+            match (arg.short_flag, arg.long_flag.as_deref()) {
+                (Some(s), Some(l)) => line.push_str(&format!(" [-{}|--{}]", s, l)),
+                (Some(s), None) => line.push_str(&format!(" [-{}]", s)),
+                (None, Some(l)) => line.push_str(&format!(" [--{}]", l)),
+                (None, None) => line.push_str(&format!(" [{}]", arg.name.to_ascii_uppercase())),
+            }
+        }
+        line
     }
 }
 

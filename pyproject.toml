@@ -22,7 +22,7 @@ filterwarnings = [
 
 [tool.ruff]
 line-length = 120
-extend-exclude = [".git"]
+extend-exclude = [".git", "**/tests/resources"]
 
 [tool.ruff.format]
 quote-style = "double"

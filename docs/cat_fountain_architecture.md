@@ -1,3 +1,4 @@
+<!-- bot-review: ignore-doc reason="Product hardware/firmware reference architecture" -->
 # Cat Fountain (RP2040) Firmware Architecture Guide
 
 This document specifies the firmware design, task execution model, sensor data fusion algorithms, peripheral mappings, and memory protection mechanisms for the **Cat Fountain / Cat Detector** system running on the **Raspberry Pi Pico (RP2040)**.

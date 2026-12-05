@@ -392,7 +392,10 @@ mod target {
         /// # Panics
         /// Panics if the peripherals have already been taken.
         pub fn take_peripherals(&mut self) -> BoardPeripherals<'d> {
-            self.peripherals.take().expect("Peripherals already taken")
+            let Some(peripherals) = self.peripherals.take() else {
+                platform::target_panic!("Peripherals already taken");
+            };
+            peripherals
         }
 
         /// Initialize all hardware components and return the Board interface.
@@ -476,23 +479,11 @@ mod target {
             );
 
             let sensors = [
-                (
-                    "North ToF",
-                    Board::TOF_NORTH_XSHUT_PIN,
-                    Board::TOF_NORTH_I2C_ADDR,
-                ),
-                (
-                    "East ToF",
-                    Board::TOF_EAST_XSHUT_PIN,
-                    Board::TOF_EAST_I2C_ADDR,
-                ),
-                (
-                    "West ToF",
-                    Board::TOF_WEST_XSHUT_PIN,
-                    Board::TOF_WEST_I2C_ADDR,
-                ),
+                (Board::TOF_NORTH_XSHUT_PIN, Board::TOF_NORTH_I2C_ADDR),
+                (Board::TOF_EAST_XSHUT_PIN, Board::TOF_EAST_I2C_ADDR),
+                (Board::TOF_WEST_XSHUT_PIN, Board::TOF_WEST_I2C_ADDR),
             ];
-            for &(_name, xshut_pin, addr) in &sensors {
+            for &(xshut_pin, addr) in &sensors {
                 if let Some(ref mut pin) = gpio_pins[xshut_pin as usize] {
                     pin.set_high();
                     #[cfg(all(target_arch = "arm", target_os = "none"))]
@@ -528,12 +519,12 @@ mod target {
             peripheral::init_i2c!(&mut current_sensor, &mut boot_status);
 
             // Extract pins needed for drivers/controllers
-            let mut pump_diag = gpio_pins[Board::PUMP_DIAG_PIN as usize]
-                .take()
-                .expect("Pump DIAG pin must be available");
-            let mut speed_pin = gpio_pins[Board::SPEED_SENSE_PIN as usize]
-                .take()
-                .expect("Speed sense pin must be available");
+            let Some(mut pump_diag) = gpio_pins[Board::PUMP_DIAG_PIN as usize].take() else {
+                platform::target_panic!("Pump DIAG pin must be available");
+            };
+            let Some(mut speed_pin) = gpio_pins[Board::SPEED_SENSE_PIN as usize].take() else {
+                platform::target_panic!("Speed sense pin must be available");
+            };
 
             pump_diag.set_as_input();
             pump_diag.set_pull(Pull::Down);
@@ -556,18 +547,19 @@ mod target {
             );
             let speed_sensor = peripheral::mock::MockSpeedSensor::new(0);
 
-            let fuel_gauge_alert_pin = gpio_pins[Board::FUEL_GAUGE_INT_PIN as usize]
-                .take()
-                .expect("Fuel gauge alert pin must be available");
-            let pin_north = gpio_pins[Board::TOF_NORTH_INT_PIN as usize]
-                .take()
-                .expect("North ToF interrupt pin must be available");
-            let pin_east = gpio_pins[Board::TOF_EAST_INT_PIN as usize]
-                .take()
-                .expect("East ToF interrupt pin must be available");
-            let pin_west = gpio_pins[Board::TOF_WEST_INT_PIN as usize]
-                .take()
-                .expect("West ToF interrupt pin must be available");
+            let Some(fuel_gauge_alert_pin) = gpio_pins[Board::FUEL_GAUGE_INT_PIN as usize].take()
+            else {
+                platform::target_panic!("Fuel gauge alert pin must be available");
+            };
+            let Some(pin_north) = gpio_pins[Board::TOF_NORTH_INT_PIN as usize].take() else {
+                platform::target_panic!("North ToF interrupt pin must be available");
+            };
+            let Some(pin_east) = gpio_pins[Board::TOF_EAST_INT_PIN as usize].take() else {
+                platform::target_panic!("East ToF interrupt pin must be available");
+            };
+            let Some(pin_west) = gpio_pins[Board::TOF_WEST_INT_PIN as usize].take() else {
+                platform::target_panic!("West ToF interrupt pin must be available");
+            };
 
             // Construct final drivers wrapping SHARED_I2C static cell
             let make_tof = |addr, direction| {
@@ -764,7 +756,7 @@ mod target {
     }
 
     impl platform::i2c::PlatformI2cRecovery for Rp2040I2cRecovery {
-        unsafe fn recover_i2c_bus(&self) -> Result<(), &'static str> {
+        unsafe fn recover_i2c_bus(&self) -> Result<(), platform::cli::DefStr> {
             use embassy_rp::gpio::{Flex, Pull};
             let mut scl = Flex::new(unsafe { embassy_rp::gpio::AnyPin::steal(self.scl_pin) });
             let mut sda = Flex::new(unsafe { embassy_rp::gpio::AnyPin::steal(self.sda_pin) });

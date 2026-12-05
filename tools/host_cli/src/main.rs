@@ -1,40 +1,40 @@
-//! Host command-line utility for streaming defmt logs and running interactive console via RTT from an attached target device.
+//! Host command-line utility for streaming `defmt` logs and running an interactive CLI shell over the firmware wire protocol (`swd`, `uart`, `ble`).
 
 use clap::{Args, Parser, Subcommand};
+use host_cli::{
+    run_boot_status, run_wire_session, tracing, StreamSelection, TransportSelection,
+    WireAttachBehavior, WireEndpointConfig, WireOutputConfig, WireSessionOptions,
+    WireTargetMetadata, DEFAULT_WIRE_UART_BAUD,
+};
 use std::fs;
 use std::path::PathBuf;
 
-mod rtt;
-use host_cli::tracing;
+/// Default SWD probe clock frequency in kHz when `--speed` and `PROBE_RS_SPEED` are unset.
+const DEFAULT_PROBE_SPEED_KHZ: u32 = 1_000;
 
-#[derive(clap::ValueEnum, Clone, Debug, PartialEq)]
-pub enum ChannelMode {
-    /// Stream only defmt system logs
-    Defmt,
-    /// Stream only interactive CLI shell
-    Cli,
-    /// Stream both logs and interactive shell
-    Both,
-}
+/// Spinner tick interval in milliseconds when rendering interactive terminal status.
+const SPINNER_TICK_MS: u64 = 80;
 
+/// Available subcommands for `host_cli`.
 #[derive(Subcommand, Debug, Clone)]
 pub enum Commands {
-    /// Query current target firmware boot status from `_SEGGER_RTT` without resetting the MCU
+    /// Query current target firmware boot status from `_XER_WIRE` / `_SEGGER_RTT` without resetting the MCU
     #[command(name = "boot-status")]
     BootStatus(BootStatusArgs),
 }
 
+/// Command-line arguments for `host_cli boot-status`.
 #[derive(Args, Debug, Clone)]
 pub struct BootStatusArgs {
-    /// Path to the ELF binary containing `_SEGGER_RTT` and `.program_metadata`
+    /// Path to the ELF binary containing `_XER_WIRE`, `_SEGGER_RTT`, and `.program_metadata`
     #[arg(short, long)]
     pub elf: PathBuf,
 
-    /// Chip name (e.g., "rp2040"). Autodetected from ELF metadata if omitted.
+    /// Chip name (e.g., `"rp2040"` or `"MCXN947"`). Autodetected from ELF metadata if omitted.
     #[arg(short, long)]
     pub chip: Option<String>,
 
-    /// Connect via a `host_debug` GDB RSP memory bridge (e.g. "127.0.0.1:50000")
+    /// Connect via a `host_debug` GDB RSP memory bridge (e.g. `"127.0.0.1:50000"`)
     #[arg(short = 'b', long)]
     pub gdb_bridge: Option<String>,
 
@@ -47,11 +47,12 @@ pub struct BootStatusArgs {
     pub json: bool,
 }
 
+/// Top-level CLI options for `host_cli`.
 #[derive(Parser, Debug)]
 #[command(
     author,
     version,
-    about = "Streams defmt logs, interactive CLI console, and target boot status via RTT",
+    about = "Streams defmt logs, interactive CLI console, and target boot status over the firmware wire protocol",
     args_conflicts_with_subcommands = true
 )]
 pub struct Cli {
@@ -59,19 +60,43 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
 
-    /// Path to the ELF binary containing defmt table and symbols
+    /// Path to the ELF binary containing defmt table, stream metadata, and symbols
     #[arg(short, long)]
     pub elf: Option<PathBuf>,
 
-    /// Chip name (e.g., "rp2040"). If omitted, it will be automatically detected from the ELF's metadata.
+    /// Chip name (e.g., `"rp2040"`). Autodetected from `.program_metadata_elf` if omitted.
     #[arg(short, long)]
     pub chip: Option<String>,
+
+    /// Physical wire transport (`auto`, `swd`, `uart`, `ble`)
+    #[arg(long, value_enum, default_value_t = TransportSelection::Auto)]
+    pub transport: TransportSelection,
+
+    /// Metadata-defined stream filter to subscribe to (`all`, `defmt`, `cli`)
+    #[arg(long, value_enum, default_value_t = StreamSelection::All)]
+    pub streams: StreamSelection,
+
+    /// Serial port path when using `--transport uart` (e.g. `"/dev/cu.usbserial-0001"`)
+    #[arg(long)]
+    pub serial_port: Option<String>,
+
+    /// Serial UART baud rate when using `--transport uart`
+    #[arg(long, default_value_t = DEFAULT_WIRE_UART_BAUD)]
+    pub baud: u32,
+
+    /// BLE device name or peripheral UUID filter when using `--transport ble`
+    #[arg(long)]
+    pub ble_device: Option<String>,
+
+    /// Optional runtime wire MTU to negotiate with target firmware upon attach (`64..=512`)
+    #[arg(long)]
+    pub mtu: Option<u16>,
 
     /// Dump currently buffered logs and exit immediately
     #[arg(short, long)]
     pub dump: bool,
 
-    /// Query current target firmware boot status from `_SEGGER_RTT` and exit
+    /// Query current target firmware boot status from `_XER_WIRE` / `_SEGGER_RTT` and exit
     #[arg(long)]
     pub boot_status: bool,
 
@@ -79,15 +104,15 @@ pub struct Cli {
     #[arg(short, long)]
     pub raw: bool,
 
-    /// Read and dump raw _SEGGER_RTT memory block and RTT buffers directly from target RAM
+    /// Read and dump raw `_XER_WIRE` and `_SEGGER_RTT` control blocks from target SRAM and exit
     #[arg(long)]
-    pub dump_mem: bool,
+    pub dump_wire: bool,
 
     /// Reset the target CPU on start
     #[arg(long)]
     pub reset: bool,
 
-    /// Connect via a `host_debug` GDB RSP memory bridge (e.g. "127.0.0.1:50000")
+    /// Connect via a `host_debug` GDB RSP memory bridge (e.g. `"127.0.0.1:50000"`)
     #[arg(short = 'b', long)]
     pub gdb_bridge: Option<String>,
 
@@ -95,13 +120,9 @@ pub struct Cli {
     #[arg(long, alias = "json")]
     pub json_events: bool,
 
-    /// Show raw hex/ascii dump of initial cached RTT CLI buffer contents on start
+    /// Show raw hex/ascii dump of initial cached CLI stream contents on start
     #[arg(long)]
     pub show_raw_cli: bool,
-
-    /// RTT channel mode to stream
-    #[arg(long, value_enum, default_value_t = ChannelMode::Both)]
-    pub channel: ChannelMode,
 
     /// Print the autodetected chip name from ELF metadata and exit
     #[arg(long)]
@@ -111,11 +132,11 @@ pub struct Cli {
     #[arg(long, value_name = "FILE")]
     pub trace: Option<String>,
 
-    /// Optional log file path receiving decoded RTT defmt and CLI output instead of stdout/stderr
+    /// Optional log file path receiving decoded defmt and CLI output instead of stdout/stderr
     #[arg(long, value_name = "LOG_FILE")]
     pub log_file: Option<PathBuf>,
 
-    /// Trace collection duration in seconds. Required when --trace is specified.
+    /// Trace collection duration in seconds. Required when `--trace` is specified.
     #[arg(long, value_name = "SECONDS")]
     pub duration: Option<u64>,
 
@@ -126,14 +147,15 @@ pub struct Cli {
 
 fn resolve_chip_name(
     explicit_chip: Option<&str>,
+    project_info: Option<&tool_common::ProjectInfo>,
     elf_path: &std::path::Path,
     has_gdb_bridge: bool,
 ) -> Result<String, String> {
     if let Some(c) = explicit_chip {
         return Ok(c.to_string());
     }
-    if let Ok(info) = host_cli::autodetect_project_info(elf_path) {
-        return Ok(info.chip);
+    if let Some(info) = project_info {
+        return Ok(info.chip.clone());
     }
     if has_gdb_bridge {
         return Ok("gdb_bridge".to_string());
@@ -148,7 +170,7 @@ fn resolve_probe_speed(explicit_speed: Option<u32>) -> u32 {
         std::env::var("PROBE_RS_SPEED")
             .ok()
             .and_then(|val| val.parse().ok())
-            .unwrap_or(1000)
+            .unwrap_or(DEFAULT_PROBE_SPEED_KHZ)
     })
 }
 
@@ -156,9 +178,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     if let Some(Commands::BootStatus(args)) = cli.command {
-        let chip = resolve_chip_name(args.chip.as_deref(), &args.elf, args.gdb_bridge.is_some())?;
+        let project_info = host_cli::autodetect_project_info(&args.elf).ok();
+        let chip = resolve_chip_name(
+            args.chip.as_deref(),
+            project_info.as_ref(),
+            &args.elf,
+            args.gdb_bridge.is_some(),
+        )?;
         let speed = resolve_probe_speed(args.speed);
-        return rtt::run_boot_status(
+        return run_boot_status(
             &chip,
             &args.elf,
             args.gdb_bridge.as_deref(),
@@ -172,10 +200,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .ok_or("Argument error: --elf <ELF> is required")?;
 
+    let project_info = host_cli::autodetect_project_info(elf_path).ok();
+
     if cli.boot_status {
-        let chip = resolve_chip_name(cli.chip.as_deref(), elf_path, cli.gdb_bridge.is_some())?;
+        let chip = resolve_chip_name(
+            cli.chip.as_deref(),
+            project_info.as_ref(),
+            elf_path,
+            cli.gdb_bridge.is_some(),
+        )?;
         let speed = resolve_probe_speed(cli.speed);
-        return rtt::run_boot_status(
+        return run_boot_status(
             &chip,
             elf_path,
             cli.gdb_bridge.as_deref(),
@@ -191,12 +226,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _chrome_guard = tracing::init_tracing(cli.trace.as_deref());
 
     if cli.print_chip {
-        let info = host_cli::autodetect_project_info(elf_path)?;
+        let info = match project_info {
+            Some(info) => info,
+            None => host_cli::autodetect_project_info(elf_path)?,
+        };
         println!("{}", info.chip);
         return Ok(());
     }
 
-    // Initialize the progress spinner (hidden in structured JSON event or file-redirection mode)
     let spinner = if cli.json_events || cli.log_file.is_some() {
         indicatif::ProgressBar::hidden()
     } else {
@@ -207,22 +244,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .template("{spinner:.green} {msg}")
                 .unwrap(),
         );
-        pb.enable_steady_tick(std::time::Duration::from_millis(80));
+        pb.enable_steady_tick(std::time::Duration::from_millis(SPINNER_TICK_MS));
         pb
     };
 
-    spinner.set_message("Reading project settings...");
+    spinner.set_message("Reading project metadata and stream descriptors...");
 
-    // 1. Resolve target chip (default to autodetection if not specified)
-    let chip = resolve_chip_name(cli.chip.as_deref(), elf_path, cli.gdb_bridge.is_some())?;
+    let chip = resolve_chip_name(
+        cli.chip.as_deref(),
+        project_info.as_ref(),
+        elf_path,
+        cli.gdb_bridge.is_some(),
+    )?;
 
-    // 2. Parse defmt table from ELF (if not in raw/dump-mem mode)
-    spinner.set_message("Loading ELF and RTT symbols...");
-    let table = if cli.raw || cli.dump_mem {
+    spinner.set_message("Loading ELF and wire symbols...");
+    let table = if cli.raw || cli.dump_wire {
         None
     } else {
         let elf_data = fs::read(elf_path)?;
-        // It's possible the ELF doesn't have a defmt section if it's a pure raw console shell
         match defmt_decoder::Table::parse(&elf_data) {
             Ok(Some(parsed_table)) => Some(parsed_table),
             _ => None,
@@ -231,33 +270,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let speed = resolve_probe_speed(cli.speed);
 
-    // 3. Run RTT connection runner
-    rtt::run_rtt(rtt::RttOptions {
-        chip: &chip,
-        table: table.as_ref(),
-        elf_path,
-        dump: cli.dump,
-        raw: cli.raw,
-        dump_mem: cli.dump_mem,
-        reset: cli.reset,
-        gdb_bridge: cli.gdb_bridge.as_deref(),
-        json_events: cli.json_events,
-        show_raw_cli: cli.show_raw_cli,
-        spinner: &spinner,
-        channel_mode: cli.channel,
-        trace: cli.trace.is_some(),
-        duration: cli.duration,
-        speed,
-        log_file: cli.log_file.as_deref(),
+    run_wire_session(WireSessionOptions {
+        target: WireTargetMetadata {
+            chip: &chip,
+            project_info: project_info.as_ref(),
+            table: table.as_ref(),
+            elf_path,
+        },
+        endpoint: WireEndpointConfig {
+            transport: cli.transport,
+            streams: cli.streams,
+            gdb_bridge: cli.gdb_bridge.as_deref(),
+            speed,
+            serial_port: cli.serial_port.as_deref(),
+            baud: cli.baud,
+            ble_device: cli.ble_device.as_deref(),
+            requested_mtu: cli.mtu,
+        },
+        behavior: WireAttachBehavior {
+            reset: cli.reset,
+            dump: cli.dump,
+            dump_wire: cli.dump_wire,
+            raw: cli.raw,
+            duration: cli.duration,
+        },
+        output: WireOutputConfig {
+            json_events: cli.json_events,
+            show_raw_cli: cli.show_raw_cli,
+            trace: cli.trace.is_some(),
+            spinner: &spinner,
+            log_file: cli.log_file.as_deref(),
+        },
     })?;
 
-    // Drop the tracing guard to ensure the trace file is written and flushed
     if cli.trace.is_some() {
         spinner.set_message("Flushing trace buffer to disk...");
     }
     drop(_chrome_guard);
 
-    // If tracing was enabled, post-process the trace file to group events by microcontroller task
     if let Some(ref trace_file) = cli.trace {
         spinner.set_message("Processing Perfetto trace timeline...");
         let raw_path = format!("{}.raw", trace_file);

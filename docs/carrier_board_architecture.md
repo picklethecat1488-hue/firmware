@@ -1,3 +1,4 @@
+<!-- bot-review: ignore-doc reason="Board hardware reference architecture" -->
 # Carrier Board 2.0 (NXP MCX N947) Firmware Architecture Guide
 
 This document specifies the dual-core firmware architecture, inter-core IPC protocol, storage partition layouts, peripheral integration models, and security boundaries for the **Carrier Board 2.0** powered by the **NXP MCX N947** dual-core Arm Cortex-M33 microcontroller.

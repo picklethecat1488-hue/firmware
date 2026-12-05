@@ -272,10 +272,10 @@ pub fn resolve_breakpoint_target(elf_path: &std::path::Path, spec: &str) -> Resu
         let demangled = format!("{:#}", rustc_demangle::demangle(name));
         if demangled == spec {
             demangled_exact = Some(addr);
-        } else if demangled.ends_with(&format!("::{}", spec)) || demangled.contains(spec) {
-            if demangled_contains.is_none_or(|prev| addr < prev) {
-                demangled_contains = Some(addr);
-            }
+        } else if (demangled.ends_with(&format!("::{}", spec)) || demangled.contains(spec))
+            && demangled_contains.is_none_or(|prev| addr < prev)
+        {
+            demangled_contains = Some(addr);
         }
     }
 

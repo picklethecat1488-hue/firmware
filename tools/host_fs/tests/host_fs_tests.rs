@@ -429,6 +429,29 @@ fn test_query_metadata_elf_geometry_checksum_and_metadata_override() {
     let _ = std::fs::remove_dir_all(&temp_dir);
     std::fs::create_dir_all(&temp_dir).unwrap();
 
+    const RP_STREAMS: &[platform::types::StreamMetadata<'static>] = &[
+        platform::types::StreamMetadata {
+            id: 0,
+            name: "defmt",
+            protocol_version: 1,
+            direction: platform::types::WireStreamDirection::Up,
+            encoding: platform::types::WireStreamEncoding::Defmt,
+            transports: &[platform::types::WireTransportKind::Swd],
+            up_size: Some(32768),
+            down_size: None,
+        },
+        platform::types::StreamMetadata {
+            id: 1,
+            name: "cli",
+            protocol_version: 1,
+            direction: platform::types::WireStreamDirection::UpDown,
+            encoding: platform::types::WireStreamEncoding::Utf8,
+            transports: &[platform::types::WireTransportKind::Swd],
+            up_size: Some(4096),
+            down_size: Some(512),
+        },
+    ];
+
     let (rp_writer, rp_elf_writer) = platform::types::ProjectMetadata::serialize_pair(
         "rp2040",
         "rp2040_flash_2mb",
@@ -445,6 +468,7 @@ fn test_query_metadata_elf_geometry_checksum_and_metadata_override() {
         192 * 1024,
         0x101B_0000,
         64 * 1024,
+        RP_STREAMS,
     );
     assert!(
         rp_writer.len <= 12,
@@ -458,11 +482,7 @@ fn test_query_metadata_elf_geometry_checksum_and_metadata_override() {
     let standalone_meta_path = temp_dir.join("standalone_prog_meta.bin");
     let standalone_elf_meta_path = temp_dir.join("standalone_prog_meta_elf.bin");
     std::fs::write(&standalone_meta_path, &rp_writer.buf[..rp_writer.len]).unwrap();
-    std::fs::write(
-        &standalone_elf_meta_path,
-        &rp_elf_writer.buf[..rp_elf_writer.len],
-    )
-    .unwrap();
+    std::fs::write(&standalone_elf_meta_path, &rp_elf_writer).unwrap();
     let status = Command::new("rustc")
         .arg(&fixture_rs)
         .arg("-o")
@@ -577,6 +597,36 @@ fn test_query_metadata_elf_geometry_checksum_and_metadata_override() {
         64 * 1024,
         0x001E_0000,
         32 * 1024,
+        &[
+            platform::types::StreamMetadata {
+                id: 0,
+                name: "defmt",
+                protocol_version: 1,
+                direction: platform::types::WireStreamDirection::Up,
+                encoding: platform::types::WireStreamEncoding::Defmt,
+                transports: &[
+                    platform::types::WireTransportKind::Swd,
+                    platform::types::WireTransportKind::Uart,
+                    platform::types::WireTransportKind::Ble,
+                ],
+                up_size: Some(20480),
+                down_size: None,
+            },
+            platform::types::StreamMetadata {
+                id: 1,
+                name: "cli",
+                protocol_version: 1,
+                direction: platform::types::WireStreamDirection::UpDown,
+                encoding: platform::types::WireStreamEncoding::Utf8,
+                transports: &[
+                    platform::types::WireTransportKind::Swd,
+                    platform::types::WireTransportKind::Uart,
+                    platform::types::WireTransportKind::Ble,
+                ],
+                up_size: Some(4096),
+                down_size: Some(512),
+            },
+        ],
     );
     assert!(
         cb_writer.len <= 12,
@@ -585,11 +635,7 @@ fn test_query_metadata_elf_geometry_checksum_and_metadata_override() {
     );
     let carrier_elf_meta_path = temp_dir.join("carrier_prog_meta_elf.bin");
     std::fs::write(&carrier_dump_path, &cb_writer.buf[..cb_writer.len]).unwrap();
-    std::fs::write(
-        &carrier_elf_meta_path,
-        &cb_elf_writer.buf[..cb_elf_writer.len],
-    )
-    .unwrap();
+    std::fs::write(&carrier_elf_meta_path, &cb_elf_writer).unwrap();
     let cb_status = Command::new("rustc")
         .arg(&fixture_rs)
         .arg("-o")
@@ -623,6 +669,9 @@ fn test_query_metadata_elf_geometry_checksum_and_metadata_override() {
             || stdout_cb.contains("program_metadata_size: 9")
     );
     assert!(stdout_cb.contains("partition[2] (metadata): address=0x001E0000 size=32768"));
+    assert!(stdout_cb.contains(
+        "stream[1] (cli): id=1 protocol_version=1 direction=up_down encoding=utf8 transports=swd,uart,ble up_size=4096 down_size=512"
+    ));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
