@@ -30,6 +30,24 @@ pub enum GpioPinDisplayState {
     High,
 }
 
+impl GpioPinDisplayState {
+    fn status_label(self) -> crate::cli::table::FixedLabel {
+        match self {
+            Self::Alt => crate::fixed_label!("Alt"),
+            Self::High => crate::fixed_label!("High (1)"),
+            Self::Low => crate::fixed_label!("Low  (0)"),
+        }
+    }
+
+    fn compact_label(self) -> crate::cli::table::FixedLabel {
+        match self {
+            Self::Alt => crate::fixed_label!("Alt"),
+            Self::Low => crate::fixed_label!("0"),
+            Self::High => crate::fixed_label!("1"),
+        }
+    }
+}
+
 /// Six-column compact GPIO row (`GP0..GP5`, etc.) rendered identically on target and host.
 #[derive(Copy, Clone)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
@@ -43,21 +61,16 @@ pub struct GpioPinLevelsRow {
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 impl defmt::Format for GpioPinLevelsRow {
     fn format(&self, fmt: defmt::Formatter) {
+        use crate::cli::table::{PadRight, PairCell};
+        let gp_prefix = crate::fixed_label!("GP");
         for (col, state) in self.states.iter().enumerate() {
             let p = self.base_pin + col as u32;
-            if p < 10 {
-                match state {
-                    GpioPinDisplayState::Alt => defmt::write!(fmt, "GP{=u32} : Alt ", p),
-                    GpioPinDisplayState::Low => defmt::write!(fmt, "GP{=u32} : 0   ", p),
-                    GpioPinDisplayState::High => defmt::write!(fmt, "GP{=u32} : 1   ", p),
-                }
-            } else {
-                match state {
-                    GpioPinDisplayState::Alt => defmt::write!(fmt, "GP{=u32}: Alt ", p),
-                    GpioPinDisplayState::Low => defmt::write!(fmt, "GP{=u32}: 0   ", p),
-                    GpioPinDisplayState::High => defmt::write!(fmt, "GP{=u32}: 1   ", p),
-                }
-            }
+            defmt::write!(
+                fmt,
+                "{}: {}",
+                PadRight(PairCell(gp_prefix, p), 4),
+                PadRight(state.compact_label(), 4)
+            );
         }
     }
 }
@@ -65,13 +78,16 @@ impl defmt::Format for GpioPinLevelsRow {
 #[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
 impl core::fmt::Display for GpioPinLevelsRow {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use crate::cli::table::{PadRight, PairCell};
+        let gp_prefix = crate::fixed_label!("GP");
         for (col, state) in self.states.iter().enumerate() {
             let p = self.base_pin + col as u32;
-            match state {
-                GpioPinDisplayState::Alt => write!(f, "GP{:<2}: Alt ", p)?,
-                GpioPinDisplayState::Low => write!(f, "GP{:<2}: 0   ", p)?,
-                GpioPinDisplayState::High => write!(f, "GP{:<2}: 1   ", p)?,
-            }
+            write!(
+                f,
+                "{}: {}",
+                PadRight(PairCell(gp_prefix, p), 4),
+                PadRight(state.compact_label(), 4)
+            )?;
         }
         Ok(())
     }
@@ -88,19 +104,9 @@ fn emit_gpio_status_pin<W: embedded_io::Write<Error = E>, E: embedded_io::Error>
     p: u32,
     state: GpioPinDisplayState,
 ) {
-    if p < 10 {
-        match state {
-            GpioPinDisplayState::Alt => crate::cli_writeln!(writer, "GP{}   Alt", p),
-            GpioPinDisplayState::High => crate::cli_writeln!(writer, "GP{}   High (1)", p),
-            GpioPinDisplayState::Low => crate::cli_writeln!(writer, "GP{}   Low  (0)", p),
-        }
-    } else {
-        match state {
-            GpioPinDisplayState::Alt => crate::cli_writeln!(writer, "GP{}  Alt", p),
-            GpioPinDisplayState::High => crate::cli_writeln!(writer, "GP{}  High (1)", p),
-            GpioPinDisplayState::Low => crate::cli_writeln!(writer, "GP{}  Low  (0)", p),
-        }
-    }
+    use crate::cli::table::{PadRight, PairCell};
+    let pin_col = PadRight(PairCell(crate::fixed_label!("GP"), p), 6);
+    crate::cli_writeln!(writer, "{}{}", pin_col, state.status_label());
 }
 
 /// Processes GPIO diagnostic CLI subcommands.

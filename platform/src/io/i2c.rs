@@ -308,6 +308,74 @@ fn parse_7bit_i2c_addr(
     Ok(addr)
 }
 
+/// Header row (`     0  1 ... f`) for an `i2c scan` hexadecimal address matrix.
+#[derive(Copy, Clone)]
+#[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+pub struct I2cScanHeader;
+
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+impl defmt::Format for I2cScanHeader {
+    fn format(&self, fmt: defmt::Formatter) {
+        use crate::cli::table::Spaces;
+        defmt::write!(fmt, "{}", Spaces(3));
+        for col in 0..16u8 {
+            defmt::write!(fmt, "{}{=u8:x}", Spaces(2), col);
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
+impl core::fmt::Display for I2cScanHeader {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use crate::cli::table::Spaces;
+        write!(f, "{}", Spaces(3))?;
+        for col in 0..16u8 {
+            write!(f, "{}{:x}", Spaces(2), col)?;
+        }
+        Ok(())
+    }
+}
+
+/// Cell state inside an [`I2cScanRow`] 16-column matrix.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+enum I2cScanCell {
+    Reserved,
+    Ack(u8),
+    Nack,
+}
+
+impl crate::cli::table::CellWidth for I2cScanCell {
+    fn cell_width(&self) -> usize {
+        match *self {
+            Self::Reserved => 0,
+            Self::Ack(_) | Self::Nack => 2,
+        }
+    }
+}
+
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+impl defmt::Format for I2cScanCell {
+    fn format(&self, fmt: defmt::Formatter) {
+        match *self {
+            Self::Reserved => {}
+            Self::Ack(addr) => defmt::write!(fmt, "{}", crate::cli::table::Hex8(addr)),
+            Self::Nack => defmt::write!(fmt, "--"),
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
+impl core::fmt::Display for I2cScanCell {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::Reserved => Ok(()),
+            Self::Ack(addr) => core::fmt::Display::fmt(&crate::cli::table::Hex8(addr), f),
+            Self::Nack => f.write_str("--"),
+        }
+    }
+}
+
 /// Single 16-address row of an `i2c scan` grid (`00: ...` through `70: ...`).
 #[derive(Copy, Clone)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
@@ -318,19 +386,26 @@ pub struct I2cScanRow {
     pub ack_mask: u16,
 }
 
+impl I2cScanRow {
+    fn cell_at(self, col: u8) -> I2cScanCell {
+        let addr_7bit = self.row_base + col;
+        if !(MIN_I2C_7BIT_ADDR..=MAX_I2C_7BIT_ADDR).contains(&addr_7bit) {
+            I2cScanCell::Reserved
+        } else if (self.ack_mask & (1u16 << col)) != 0 {
+            I2cScanCell::Ack(addr_7bit)
+        } else {
+            I2cScanCell::Nack
+        }
+    }
+}
+
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 impl defmt::Format for I2cScanRow {
     fn format(&self, fmt: defmt::Formatter) {
-        defmt::write!(fmt, "{=u8:02x}:", self.row_base);
+        use crate::cli::table::{Hex8, PadLeft};
+        defmt::write!(fmt, "{}:", Hex8(self.row_base));
         for col in 0..16u8 {
-            let addr_7bit = self.row_base + col;
-            if !(MIN_I2C_7BIT_ADDR..=MAX_I2C_7BIT_ADDR).contains(&addr_7bit) {
-                defmt::write!(fmt, "   ");
-            } else if (self.ack_mask & (1u16 << col)) != 0 {
-                defmt::write!(fmt, " {=u8:02x}", addr_7bit);
-            } else {
-                defmt::write!(fmt, " --");
-            }
+            defmt::write!(fmt, "{}", PadLeft(self.cell_at(col), 3));
         }
     }
 }
@@ -338,16 +413,10 @@ impl defmt::Format for I2cScanRow {
 #[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
 impl core::fmt::Display for I2cScanRow {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{:02x}:", self.row_base)?;
+        use crate::cli::table::{Hex8, PadLeft};
+        write!(f, "{}:", Hex8(self.row_base))?;
         for col in 0..16u8 {
-            let addr_7bit = self.row_base + col;
-            if !(MIN_I2C_7BIT_ADDR..=MAX_I2C_7BIT_ADDR).contains(&addr_7bit) {
-                f.write_str("   ")?;
-            } else if (self.ack_mask & (1u16 << col)) != 0 {
-                write!(f, " {:02x}", addr_7bit)?;
-            } else {
-                f.write_str(" --")?;
-            }
+            write!(f, "{}", PadLeft(self.cell_at(col), 3))?;
         }
         Ok(())
     }
@@ -386,10 +455,7 @@ pub async fn handle_i2c_cli<
         I2cSubcommand::Scan => {
             let i2c = resolver.resolve_i2c(bus)?;
             crate::cli_writeln!(writer, "Scanning I2C bus...");
-            crate::cli_writeln!(
-                writer,
-                "     0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f"
-            );
+            crate::cli_writeln!(writer, "{}", I2cScanHeader);
             for row in 0..8u8 {
                 let row_base = row * 16;
                 let mut ack_mask = 0u16;

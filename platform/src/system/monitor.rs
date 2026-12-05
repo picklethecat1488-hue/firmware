@@ -520,6 +520,16 @@ pub enum CoreRowState {
     Panicked,
 }
 
+impl CoreRowState {
+    fn label(self) -> crate::cli::table::FixedLabel {
+        match self {
+            Self::Panicked => crate::fixed_label!("Panicked"),
+            Self::Stuck => crate::fixed_label!("Stuck"),
+            Self::Running => crate::fixed_label!("Running"),
+        }
+    }
+}
+
 /// Formatted single-core status row for `core status` CLI output.
 #[derive(Copy, Clone)]
 #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
@@ -541,19 +551,16 @@ pub struct CoreMonitorRow {
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 impl defmt::Format for CoreMonitorRow {
     fn format(&self, fmt: defmt::Formatter) {
-        defmt::write!(fmt, "Core{=usize} ", self.cpuid);
-        match self.state {
-            CoreRowState::Panicked => defmt::write!(fmt, "Panicked     "),
-            CoreRowState::Stuck => defmt::write!(fmt, "Stuck        "),
-            CoreRowState::Running => defmt::write!(fmt, "Running      "),
-        }
+        use crate::cli::table::{PadRight, PairCell};
         defmt::write!(
             fmt,
-            "{=u32}  {=bool}  {=bool}  {=u32}ms",
-            self.last_progress_ms,
-            self.stuck,
-            self.panicked,
-            self.timeout_ms
+            "{}{}{}{}{}{}",
+            PadRight(PairCell(crate::fixed_label!("Core"), self.cpuid), 6),
+            PadRight(self.state.label(), 13),
+            PadRight(self.last_progress_ms, 15),
+            PadRight(self.stuck, 7),
+            PadRight(self.panicked, 10),
+            PairCell(self.timeout_ms, crate::fixed_label!("ms"))
         );
     }
 }
@@ -561,20 +568,16 @@ impl defmt::Format for CoreMonitorRow {
 #[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
 impl core::fmt::Display for CoreMonitorRow {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let status_str = match self.state {
-            CoreRowState::Panicked => "Panicked",
-            CoreRowState::Stuck => "Stuck",
-            CoreRowState::Running => "Running",
-        };
+        use crate::cli::table::{PadRight, PairCell};
         write!(
             f,
-            "Core{:<1} {:<12} {:<14} {:<6} {:<9} {}ms",
-            self.cpuid,
-            status_str,
-            self.last_progress_ms,
-            self.stuck,
-            self.panicked,
-            self.timeout_ms
+            "{}{}{}{}{}{}",
+            PadRight(PairCell(crate::fixed_label!("Core"), self.cpuid), 6),
+            PadRight(self.state.label(), 13),
+            PadRight(self.last_progress_ms, 15),
+            PadRight(self.stuck, 7),
+            PadRight(self.panicked, 10),
+            PairCell(self.timeout_ms, crate::fixed_label!("ms"))
         )
     }
 }

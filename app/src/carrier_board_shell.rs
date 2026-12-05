@@ -34,6 +34,7 @@ controller::declare_active_shell_commands! {
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 #[embassy_executor::task]
 async fn carrier_shell_main_task(spawner: Spawner) {
+    use platform::cli::TargetExpect as _;
     platform::rtt::set_rtt_boot_state(platform::rtt::TargetBootState::Booting);
     // Initialize board peripherals using the unified Carrier Board 2.0 BSP configuration
     let mut board = app::Board::init().await;
@@ -82,12 +83,12 @@ async fn carrier_shell_main_task(spawner: Spawner) {
 
     // Retrieve peripherals and store board in global OnceLock static
     let peripherals = board.take_peripherals();
-    if app::BOARD.set(board).is_err() {
-        platform::target_panic!("Failed to set Carrier Board BOARD static");
-    }
-    let Some(board_ref) = app::BOARD.get() else {
-        platform::target_panic!("Carrier Board BOARD static not initialized");
-    };
+    app::BOARD.set(board).target_expect(platform::def_str!(
+        "Failed to set Carrier Board BOARD static"
+    ));
+    let board_ref = app::BOARD.get().target_expect(platform::def_str!(
+        "Carrier Board BOARD static not initialized"
+    ));
 
     // Initialize board subcontrollers
     let mut controllers = app::init_controllers(board_ref, peripherals).await;
@@ -117,13 +118,13 @@ async fn carrier_shell_main_task(spawner: Spawner) {
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 #[cortex_m_rt::entry]
 fn main() -> ! {
+    use platform::cli::TargetExpect as _;
     let spawner_c0 = app::spawner_core0();
-    if spawner_c0
+    spawner_c0
         .spawn(carrier_shell_main_task(spawner_c0))
-        .is_err()
-    {
-        platform::target_panic!("Failed to spawn carrier_shell_main_task");
-    }
+        .target_expect(platform::def_str!(
+            "Failed to spawn carrier_shell_main_task"
+        ));
     app::run_executor(platform::types::CpuId::Core0);
 }
 

@@ -131,3 +131,61 @@ fn test_tabular_i2c_scan_and_gpio_bank_alignment() {
     assert!(gpio_out.contains("GP12: Alt "));
     assert!(gpio_out.contains("GP29: 0   "));
 }
+
+#[test]
+fn test_target_expect_unwraps_without_debug_bound_and_cli_table_primitives() {
+    use platform::cli::table::{Hex8, PadLeft, PadRight, PaddedRow, PairCell};
+    use platform::cli::TargetExpect as _;
+    use platform::core_monitor::{CoreMonitorRow, CoreRowState};
+
+    struct NonDebugError;
+
+    let ok_res: Result<u32, NonDebugError> = Ok(99);
+    assert_eq!(ok_res.target_expect(platform::def_str!("must succeed")), 99);
+    assert_eq!(
+        Some("active").target_expect(platform::def_str!("option present")),
+        "active"
+    );
+
+    assert_eq!(
+        format!(
+            "{}",
+            PadRight(PairCell(platform::fixed_label!("GP"), 4u32), 6)
+        ),
+        "GP4   "
+    );
+    assert_eq!(format!("{}", PadLeft(Hex8(0x3a), 4)), "  3a");
+
+    let cells = [
+        platform::fixed_label!("north"),
+        platform::fixed_label!("east"),
+    ];
+    let header = PaddedRow {
+        cells: &cells,
+        col_width: 8,
+        leading_crlf: false,
+    };
+    assert_eq!(format!("{}", header), "north   east    ");
+
+    let core_row = CoreMonitorRow {
+        cpuid: 0,
+        state: CoreRowState::Running,
+        last_progress_ms: 42,
+        stuck: false,
+        panicked: false,
+        timeout_ms: 5000,
+    };
+    assert_eq!(
+        format!("{}", core_row),
+        "Core0 Running      42             false  false     5000ms"
+    );
+}
+
+#[test]
+#[should_panic(expected = "channel full during wake lock update")]
+fn test_target_expect_panics_with_def_str_message_on_err() {
+    use platform::cli::TargetExpect as _;
+    struct NonDebugChannelFull;
+    let err_res: Result<(), NonDebugChannelFull> = Err(NonDebugChannelFull);
+    err_res.target_expect(platform::def_str!("channel full during wake lock update"));
+}

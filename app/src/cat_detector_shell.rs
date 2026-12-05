@@ -51,6 +51,7 @@ async fn led_task(led_ctrl: controller::led_controller::LedController<app::LedDe
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 #[embassy_executor::task]
 async fn shell_main_task(spawner: Spawner, p: embassy_rp::Peripherals) {
+    use platform::cli::TargetExpect as _;
     platform::rtt::set_rtt_boot_state(platform::rtt::TargetBootState::Booting);
     // Initialize board peripherals using the unified board configuration
     let mut board = app::Board::init(p).await;
@@ -85,12 +86,12 @@ async fn shell_main_task(spawner: Spawner, p: embassy_rp::Peripherals) {
 
     // Retrieve peripherals and store board in global OnceLock static
     let peripherals = board.take_peripherals();
-    if app::BOARD.set(board).is_err() {
-        platform::target_panic!("Failed to set BOARD static");
-    }
-    let Some(board_ref) = app::BOARD.get() else {
-        platform::target_panic!("BOARD static not initialized");
-    };
+    app::BOARD
+        .set(board)
+        .target_expect(platform::def_str!("Failed to set BOARD static"));
+    let board_ref = app::BOARD
+        .get()
+        .target_expect(platform::def_str!("BOARD static not initialized"));
 
     // Initialize board peripherals and subcontrollers
     let mut controllers = app::init_controllers(board_ref, peripherals).await;
@@ -124,11 +125,12 @@ async fn shell_main_task(spawner: Spawner, p: embassy_rp::Peripherals) {
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 #[cortex_m_rt::entry]
 fn main() -> ! {
+    use platform::cli::TargetExpect as _;
     let p = embassy_rp::init(Default::default());
     let spawner_c0 = app::spawner_core0();
-    if spawner_c0.spawn(shell_main_task(spawner_c0, p)).is_err() {
-        platform::target_panic!("Failed to spawn shell_main_task");
-    }
+    spawner_c0
+        .spawn(shell_main_task(spawner_c0, p))
+        .target_expect(platform::def_str!("Failed to spawn shell_main_task"));
     app::run_executor(platform::types::CpuId::Core0);
 }
 

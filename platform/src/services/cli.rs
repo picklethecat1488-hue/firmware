@@ -1,5 +1,62 @@
 //! Shared CLI utilities, deferred `.defmt` string handles (`DefStr`), and helper macros.
 
+/// Zero-allocation CLI cell and tabular row formatting utilities.
+#[path = "cli_table.rs"]
+pub mod table;
+
+/// Helper macro constructing a [`table::FixedLabel`] with an interned [`DefStr`] and compile-time byte length.
+#[macro_export]
+macro_rules! fixed_label {
+    ($lit:literal) => {
+        $crate::cli::table::FixedLabel::new($crate::def_str!($lit), $lit.len())
+    };
+}
+
+/// Extension trait providing a zero-`core::fmt` alternative to `Result::expect` and `Option::expect`.
+///
+/// Unlike `core::result::Result::expect`, [`TargetExpect::target_expect`] does not require
+/// `E: core::fmt::Debug` and defers the panic message into `.defmt` on bare-metal ARM targets.
+pub trait TargetExpect<T> {
+    /// Returns the contained value, or triggers a target-compatible panic displaying `msg`.
+    fn target_expect(self, msg: DefStr) -> T;
+}
+
+impl<T, E> TargetExpect<T> for Result<T, E> {
+    #[inline]
+    #[track_caller]
+    fn target_expect(self, msg: DefStr) -> T {
+        match self {
+            Ok(val) => val,
+            #[cfg(all(target_arch = "arm", target_os = "none", feature = "deferred-strings"))]
+            Err(_) => crate::defmt::panic!("{}", msg),
+            #[cfg(not(all(
+                target_arch = "arm",
+                target_os = "none",
+                feature = "deferred-strings"
+            )))]
+            Err(_) => core::panic!("{}", msg.as_str()),
+        }
+    }
+}
+
+impl<T> TargetExpect<T> for Option<T> {
+    #[inline]
+    #[track_caller]
+    fn target_expect(self, msg: DefStr) -> T {
+        match self {
+            Some(val) => val,
+            #[cfg(all(target_arch = "arm", target_os = "none", feature = "deferred-strings"))]
+            None => crate::defmt::panic!("{}", msg),
+            #[cfg(not(all(
+                target_arch = "arm",
+                target_os = "none",
+                feature = "deferred-strings"
+            )))]
+            None => core::panic!("{}", msg.as_str()),
+        }
+    }
+}
+
 /// Deferred firmware string reference.
 ///
 /// When compiled for bare-metal ARM targets with the default `deferred-strings` feature enabled,

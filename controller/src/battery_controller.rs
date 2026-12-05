@@ -733,8 +733,11 @@ impl<MutexRaw: RawMutex + 'static, const N: usize> crate::SystemFeature<MutexRaw
         if let Some(ref battery_tx) = self.battery_tx {
             let res = battery_tx.try_send(crate::BatteryCommand::UpdateWakeLocks(wake_locks));
             #[cfg(all(target_arch = "arm", target_os = "none"))]
-            if res.is_err() {
-                platform::target_panic!("Failed to signal wake locks update to battery controller");
+            {
+                use platform::cli::TargetExpect as _;
+                res.target_expect(platform::def_str!(
+                    "Failed to signal wake locks update to battery controller"
+                ));
             }
             #[cfg(not(all(target_arch = "arm", target_os = "none")))]
             let _ = res;
@@ -753,8 +756,11 @@ impl<MutexRaw: RawMutex + 'static> crate::Periodic for BatteryFeatureConfig<Mute
         if let Some(ref battery_tx) = self.battery_tx {
             let res = battery_tx.try_send(BatteryCommand::SetInterval(interval));
             #[cfg(all(target_arch = "arm", target_os = "none"))]
-            if res.is_err() {
-                platform::target_panic!("Failed to send periodic interval to battery controller");
+            {
+                use platform::cli::TargetExpect as _;
+                res.target_expect(platform::def_str!(
+                    "Failed to send periodic interval to battery controller"
+                ));
             }
             #[cfg(not(all(target_arch = "arm", target_os = "none")))]
             let _ = res;

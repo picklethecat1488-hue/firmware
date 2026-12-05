@@ -31,15 +31,16 @@ board::emit_project_metadata!();
 #[platform::tracing::instrument(name = "boot", level = "info", skip(spawner, p))]
 #[embassy_executor::task]
 async fn bootstrap_task(spawner: Spawner, p: embassy_rp::Peripherals) {
+    use platform::cli::TargetExpect as _;
     platform::rtt::set_rtt_boot_state(platform::rtt::TargetBootState::Booting);
     let mut board = app::Board::init(p).await;
     let peripherals = board.take_peripherals();
-    if app::BOARD.set(board).is_err() {
-        platform::target_panic!("Failed to set BOARD static");
-    }
-    let Some(board_ref) = app::BOARD.get() else {
-        platform::target_panic!("BOARD static not initialized");
-    };
+    app::BOARD
+        .set(board)
+        .target_expect(platform::def_str!("Failed to set BOARD static"));
+    let board_ref = app::BOARD
+        .get()
+        .target_expect(platform::def_str!("BOARD static not initialized"));
     let mut controllers = app::init_controllers(board_ref, peripherals).await;
 
     // Route defmt logs to RTT
@@ -133,13 +134,14 @@ async fn bootstrap_task(spawner: Spawner, p: embassy_rp::Peripherals) {
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 #[cortex_m_rt::entry]
 fn main() -> ! {
+    use platform::cli::TargetExpect as _;
     let p = embassy_rp::init(Default::default());
 
     let spawner_c0 = app::spawner_core0();
 
-    if spawner_c0.spawn(bootstrap_task(spawner_c0, p)).is_err() {
-        platform::target_panic!("Failed to spawn bootstrap task");
-    }
+    spawner_c0
+        .spawn(bootstrap_task(spawner_c0, p))
+        .target_expect(platform::def_str!("Failed to spawn bootstrap task"));
     app::run_executor(platform::types::CpuId::Core0);
 }
 

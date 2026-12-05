@@ -179,7 +179,7 @@ impl<I: I2c> FuelGauge for Max17048<I> {
         let res = self.read_register(Register::VCELL).await;
         if let Err(ref _e) = res {
             log_warn!(
-                "MAX17048: Failed to read cell voltage at address 0x{:02x}: {:?}",
+                "Failed to read cell voltage at address 0x{:02x}: {:?}",
                 self.address,
                 _e
             );
@@ -199,7 +199,7 @@ impl<I: I2c> FuelGauge for Max17048<I> {
         let res = self.read_register(Register::SOC).await;
         if let Err(ref _e) = res {
             log_warn!(
-                "MAX17048: Failed to read state of charge at address 0x{:02x}: {:?}",
+                "Failed to read state of charge at address 0x{:02x}: {:?}",
                 self.address,
                 _e
             );

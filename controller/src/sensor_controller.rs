@@ -915,6 +915,52 @@ const MAX_SENSOR_COLUMNS: usize = 8;
 const SENSOR_COLUMN_WIDTH: usize = 40;
 
 #[derive(Clone, Copy)]
+enum SensorHeaderCell<'a> {
+    Known(platform::cli::table::FixedLabel),
+    Dynamic(platform::cli::RuntimeStr<'a>),
+}
+
+impl<'a> SensorHeaderCell<'a> {
+    fn from_name(name: &'a str) -> Self {
+        match name {
+            "north" => Self::Known(platform::fixed_label!("north")),
+            "east" => Self::Known(platform::fixed_label!("east")),
+            "west" => Self::Known(platform::fixed_label!("west")),
+            other => Self::Dynamic(platform::cli::RuntimeStr(other)),
+        }
+    }
+}
+
+impl platform::cli::table::CellWidth for SensorHeaderCell<'_> {
+    fn cell_width(&self) -> usize {
+        match *self {
+            Self::Known(lbl) => lbl.cell_width(),
+            Self::Dynamic(s) => s.cell_width(),
+        }
+    }
+}
+
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+impl defmt::Format for SensorHeaderCell<'_> {
+    fn format(&self, fmt: defmt::Formatter) {
+        match *self {
+            Self::Known(lbl) => defmt::write!(fmt, "{}", lbl),
+            Self::Dynamic(s) => defmt::write!(fmt, "{}", s),
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
+impl core::fmt::Display for SensorHeaderCell<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::Known(lbl) => core::fmt::Display::fmt(&lbl, f),
+            Self::Dynamic(s) => core::fmt::Display::fmt(&s, f),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum SensorStatusCell {
     Unused,
     Failed,
@@ -924,151 +970,51 @@ enum SensorStatusCell {
     XTalk { raw: u16, cal: u16, xtalk: u16 },
 }
 
-const fn u16_decimal_digits(v: u16) -> usize {
-    if v >= 10_000 {
-        5
-    } else if v >= 1_000 {
-        4
-    } else if v >= 100 {
-        3
-    } else if v >= 10 {
-        2
-    } else {
-        1
-    }
-}
-
-impl SensorStatusCell {
-    const fn rendered_len(&self) -> usize {
+impl platform::cli::table::CellWidth for SensorStatusCell {
+    fn cell_width(&self) -> usize {
+        use platform::cli::table::decimal_digits_u16;
         match *self {
             Self::Unused => 0,
             Self::Failed => 6,
             Self::Invalid => 7,
-            Self::Raw(raw) => u16_decimal_digits(raw) + 2,
-            Self::Calibrated { raw, cal } => u16_decimal_digits(raw) + u16_decimal_digits(cal) + 12,
+            Self::Raw(raw) => decimal_digits_u16(raw) + 2,
+            Self::Calibrated { raw, cal } => decimal_digits_u16(raw) + decimal_digits_u16(cal) + 12,
             Self::XTalk { raw, cal, xtalk } => {
-                u16_decimal_digits(raw) + u16_decimal_digits(cal) + u16_decimal_digits(xtalk) + 26
+                decimal_digits_u16(raw) + decimal_digits_u16(cal) + decimal_digits_u16(xtalk) + 26
             }
         }
     }
 }
 
-struct SensorStatusHeader<'a> {
-    names: [&'a str; MAX_SENSOR_COLUMNS],
-    count: usize,
-}
-
 #[cfg(all(target_arch = "arm", target_os = "none"))]
-impl defmt::Format for SensorStatusHeader<'_> {
+impl defmt::Format for SensorStatusCell {
     fn format(&self, fmt: defmt::Formatter) {
-        defmt::write!(fmt, "\r\n");
-        for idx in 0..self.count {
-            let name = self.names[idx];
-            match name {
-                "north" => defmt::write!(fmt, "north                                   "),
-                "east" => defmt::write!(fmt, "east                                    "),
-                "west" => defmt::write!(fmt, "west                                    "),
-                other => {
-                    defmt::write!(fmt, "{}", other);
-                    let mut pad = SENSOR_COLUMN_WIDTH.saturating_sub(other.len());
-                    while pad >= 8 {
-                        defmt::write!(fmt, "        ");
-                        pad -= 8;
-                    }
-                    while pad > 0 {
-                        defmt::write!(fmt, " ");
-                        pad -= 1;
-                    }
-                }
+        match *self {
+            Self::Unused => {}
+            Self::Failed => defmt::write!(fmt, "FAILED"),
+            Self::Invalid => defmt::write!(fmt, "INVALID"),
+            Self::Raw(raw) => defmt::write!(fmt, "{}mm", raw),
+            Self::Calibrated { raw, cal } => defmt::write!(fmt, "{}mm (cal: {}mm)", raw, cal),
+            Self::XTalk { raw, cal, xtalk } => {
+                defmt::write!(fmt, "{}mm (cal: {}mm, xtalk: {}mMCPS)", raw, cal, xtalk)
             }
         }
     }
 }
 
 #[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
-impl core::fmt::Display for SensorStatusHeader<'_> {
+impl core::fmt::Display for SensorStatusCell {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("\r\n")?;
-        for idx in 0..self.count {
-            let name = self.names[idx];
-            f.write_str(name)?;
-            let mut pad = SENSOR_COLUMN_WIDTH.saturating_sub(name.len());
-            while pad >= 8 {
-                f.write_str("        ")?;
-                pad -= 8;
-            }
-            while pad > 0 {
-                f.write_str(" ")?;
-                pad -= 1;
+        match *self {
+            Self::Unused => Ok(()),
+            Self::Failed => f.write_str("FAILED"),
+            Self::Invalid => f.write_str("INVALID"),
+            Self::Raw(raw) => core::write!(f, "{}mm", raw),
+            Self::Calibrated { raw, cal } => core::write!(f, "{}mm (cal: {}mm)", raw, cal),
+            Self::XTalk { raw, cal, xtalk } => {
+                core::write!(f, "{}mm (cal: {}mm, xtalk: {}mMCPS)", raw, cal, xtalk)
             }
         }
-        Ok(())
-    }
-}
-
-struct SensorStatusRow {
-    cells: [SensorStatusCell; MAX_SENSOR_COLUMNS],
-    count: usize,
-}
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-impl defmt::Format for SensorStatusRow {
-    fn format(&self, fmt: defmt::Formatter) {
-        for idx in 0..self.count {
-            let cell = self.cells[idx];
-            match cell {
-                SensorStatusCell::Unused => {}
-                SensorStatusCell::Failed => defmt::write!(fmt, "FAILED"),
-                SensorStatusCell::Invalid => defmt::write!(fmt, "INVALID"),
-                SensorStatusCell::Raw(raw) => defmt::write!(fmt, "{}mm", raw),
-                SensorStatusCell::Calibrated { raw, cal } => {
-                    defmt::write!(fmt, "{}mm (cal: {}mm)", raw, cal)
-                }
-                SensorStatusCell::XTalk { raw, cal, xtalk } => {
-                    defmt::write!(fmt, "{}mm (cal: {}mm, xtalk: {}mMCPS)", raw, cal, xtalk)
-                }
-            }
-            let mut pad = SENSOR_COLUMN_WIDTH.saturating_sub(cell.rendered_len());
-            while pad >= 8 {
-                defmt::write!(fmt, "        ");
-                pad -= 8;
-            }
-            while pad > 0 {
-                defmt::write!(fmt, " ");
-                pad -= 1;
-            }
-        }
-    }
-}
-
-#[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
-impl core::fmt::Display for SensorStatusRow {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        for idx in 0..self.count {
-            let cell = self.cells[idx];
-            match cell {
-                SensorStatusCell::Unused => {}
-                SensorStatusCell::Failed => f.write_str("FAILED")?,
-                SensorStatusCell::Invalid => f.write_str("INVALID")?,
-                SensorStatusCell::Raw(raw) => core::write!(f, "{}mm", raw)?,
-                SensorStatusCell::Calibrated { raw, cal } => {
-                    core::write!(f, "{}mm (cal: {}mm)", raw, cal)?
-                }
-                SensorStatusCell::XTalk { raw, cal, xtalk } => {
-                    core::write!(f, "{}mm (cal: {}mm, xtalk: {}mMCPS)", raw, cal, xtalk)?
-                }
-            }
-            let mut pad = SENSOR_COLUMN_WIDTH.saturating_sub(cell.rendered_len());
-            while pad >= 8 {
-                f.write_str("        ")?;
-                pad -= 8;
-            }
-            while pad > 0 {
-                f.write_str(" ")?;
-                pad -= 1;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -1120,16 +1066,18 @@ pub async fn handle_sensor_cli<
 
             let header_sensors = resolver.sensors();
             let header_count = core::cmp::min(header_sensors.len(), MAX_SENSOR_COLUMNS);
-            let mut header_names = [""; MAX_SENSOR_COLUMNS];
+            let mut header_cells =
+                [SensorHeaderCell::Dynamic(platform::cli::RuntimeStr("")); MAX_SENSOR_COLUMNS];
             for (idx, named) in header_sensors.iter().take(header_count).enumerate() {
-                header_names[idx] = named.name;
+                header_cells[idx] = SensorHeaderCell::from_name(named.name);
             }
             platform::cli_writeln!(
                 writer,
                 "{}",
-                SensorStatusHeader {
-                    names: header_names,
-                    count: header_count,
+                platform::cli::table::PaddedRow {
+                    cells: &header_cells[..header_count],
+                    col_width: SENSOR_COLUMN_WIDTH,
+                    leading_crlf: true,
                 }
             );
 
@@ -1200,7 +1148,15 @@ pub async fn handle_sensor_cli<
                         Err(_) => SensorStatusCell::Failed,
                     };
                 }
-                platform::cli_writeln!(writer, "{}", SensorStatusRow { cells, count });
+                platform::cli_writeln!(
+                    writer,
+                    "{}",
+                    platform::cli::table::PaddedRow {
+                        cells: &cells[..count],
+                        col_width: SENSOR_COLUMN_WIDTH,
+                        leading_crlf: false,
+                    }
+                );
             }
             Ok(())
         }

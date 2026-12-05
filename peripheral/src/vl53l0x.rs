@@ -165,7 +165,7 @@ impl<I: I2c> Vl53l0x<I> {
             });
         if let Err(ref _e) = res {
             log_warn!(
-                "VL53L0X: Failed to locate or set address to 0x{:02x} (current address: 0x{:02x}): {:?}",
+                "Failed to locate or set address to 0x{:02x} (current address: 0x{:02x}): {:?}",
                 new_address,
                 self.address,
                 _e
@@ -278,7 +278,7 @@ impl<I: I2c> Vl53l0x<I> {
             });
         if let Err(ref _e) = res {
             log_warn!(
-                "VL53L0X: Failed to clear interrupt at address 0x{:02x}: {:?}",
+                "Failed to clear interrupt at address 0x{:02x}: {:?}",
                 self.address,
                 _e
             );
@@ -304,7 +304,7 @@ impl<I: I2c> Vl53l0x<I> {
             });
         if let Err(ref _e) = res {
             log_warn!(
-                "VL53L0X: Failed to set timing budget at address 0x{:02x}: {:?}",
+                "Failed to set timing budget at address 0x{:02x}: {:?}",
                 self.address,
                 _e
             );
@@ -323,7 +323,7 @@ impl<I: I2c> Vl53l0x<I> {
             .map_err(|e| e.to_i2c_error(self.address as u16, 0x44));
         if let Err(ref _e) = res {
             log_warn!(
-                "VL53L0X: Failed to set signal rate limit to {} at address 0x{:02x}: {:?}",
+                "Failed to set signal rate limit to {} at address 0x{:02x}: {:?}",
                 limit_mcps,
                 self.address,
                 _e
