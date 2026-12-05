@@ -183,8 +183,8 @@ def test_cr_4bdad9c1_help_command_and_rtt_reset():
             assert mock_popen.called
             called_cmd = mock_popen.call_args[0][0]
             assert "--reset" in called_cmd
-            assert "--channel" in called_cmd
-            assert "both" in called_cmd
+            assert "--streams" in called_cmd
+            assert "all" in called_cmd
 
     # 3. Verify stop_rtt_streaming cleanly terminates rtt_process when still alive after stdin close
     mock_active = MagicMock()

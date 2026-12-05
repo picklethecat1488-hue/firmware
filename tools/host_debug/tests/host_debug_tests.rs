@@ -1,11 +1,12 @@
 //! Unit, RSP command-coverage, and live `arm-none-eabi-gdb` TCP integration tests for `host_debug`.
 
 use host_debug::{
-    are_hw_breakpoint_registers_armed, build_arm_cortex_m_register_layout, decode_hex, encode_hex,
-    extract_next_rsp_frame, format_rsp_packet, start_debug_server_with_backend,
-    supports_arm_hw_breakpoint_at, ArmBreakpointManager, ArmHardwareOps, DebugBackend,
-    DebugServerConfig, ProcessorArch, RspAction, RspCoreHandler, RspFrame, RspReplyCode,
-    TargetArchProfile, TargetRegisterLayout,
+    analyze_thumb_range_step, are_hw_breakpoint_registers_armed,
+    build_arm_cortex_m_register_layout, decode_hex, encode_hex, extract_next_rsp_frame,
+    format_rsp_packet, start_debug_server_with_backend, supports_arm_hw_breakpoint_at,
+    ArmBreakpointManager, ArmHardwareOps, DebugBackend, DebugServerConfig, HaltedSramCache,
+    ProcessorArch, RspAction, RspCoreHandler, RspFrame, RspReplyCode, TargetArchProfile,
+    TargetRegisterLayout,
 };
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -85,6 +86,8 @@ struct SharedMockHardware {
     memory: BTreeMap<u64, u8>,
     core1_rearm_count: usize,
     non_halting_mem_ops: usize,
+    usb_roundtrip_delay: Option<Duration>,
+    swd_ops: usize,
 }
 
 struct SharedHwAdapter<'a> {
@@ -96,16 +99,37 @@ impl ArmHardwareOps for SharedHwAdapter<'_> {
         self.state.lock().unwrap().cores[core_idx].arch
     }
 
+    fn try_read_rom_bytes(&self, addr: u64, buf: &mut [u8]) -> bool {
+        let Some(end) = addr.checked_add(buf.len() as u64) else {
+            return false;
+        };
+        if end > 0x2000_0000 {
+            return false;
+        }
+        let guard = self.state.lock().unwrap();
+        for (idx, slot) in buf.iter_mut().enumerate() {
+            *slot = guard.memory.get(&(addr + idx as u64)).copied().unwrap_or(0);
+        }
+        true
+    }
+
     fn raw_read_memory(
         &mut self,
         _core_idx: usize,
         addr: u64,
         buf: &mut [u8],
     ) -> Result<(), String> {
-        let mut guard = self.state.lock().unwrap();
-        guard.non_halting_mem_ops += 1;
-        for (idx, slot) in buf.iter_mut().enumerate() {
-            *slot = guard.memory.get(&(addr + idx as u64)).copied().unwrap_or(0);
+        let delay = {
+            let mut guard = self.state.lock().unwrap();
+            guard.non_halting_mem_ops += 1;
+            guard.swd_ops += 1;
+            for (idx, slot) in buf.iter_mut().enumerate() {
+                *slot = guard.memory.get(&(addr + idx as u64)).copied().unwrap_or(0);
+            }
+            guard.usb_roundtrip_delay
+        };
+        if let Some(d) = delay {
+            std::thread::sleep(d);
         }
         Ok(())
     }
@@ -148,43 +172,141 @@ impl ArmHardwareOps for SharedHwAdapter<'_> {
     }
 
     fn raw_step_core(&mut self, core_idx: usize) -> Result<u32, String> {
-        let mut guard = self.state.lock().unwrap();
-        let cur_pc = guard.cores[core_idx].regs.get(&15).copied().unwrap_or(0) & !1;
-        let b0 = guard.memory.get(&(cur_pc as u64)).copied().unwrap_or(0);
-        let b1 = guard.memory.get(&(cur_pc as u64 + 1)).copied().unwrap_or(0);
-        let b2 = guard.memory.get(&(cur_pc as u64 + 2)).copied().unwrap_or(0);
-        let b3 = guard.memory.get(&(cur_pc as u64 + 3)).copied().unwrap_or(0);
-        let core = &mut guard.cores[core_idx];
-        // Hardware BPU v1/FPB re-traps at cur_pc if comparator at cur_pc was not disarmed!
-        if core.bp_ctrl_enabled && core.hw_comparators.contains(&Some(cur_pc as u64)) {
-            core.halted = true;
-            return Ok(cur_pc);
-        }
-        // Real ARM Cortex-M (`probe-rs` `armv6m::step` / `armv8m::step`) enters `CoreStatus::Sleeping`
-        // (`DHCSR.S_SLEEP = 1, S_HALT = 0`) and times out when stepping `WFE` (`0xBF20` / `0xF3AF_8002`)
-        // or `WFI` (`0xBF30` / `0xF3AF_8003`) with `DHCSR.C_MASKINTS = 1` (`WORM-LITHE-ENCHYTRAEID-678`).
-        let is_sleep_insn = ([b0, b1] == [0x20, 0xBF])
-            || ([b0, b1] == [0x30, 0xBF])
-            || ([b0, b1, b2, b3] == [0xAF, 0xF3, 0x02, 0x80])
-            || ([b0, b1, b2, b3] == [0xAF, 0xF3, 0x03, 0x80]);
-        if is_sleep_insn && core.interrupts_masked {
-            core.halted = false;
-            return Err("Timeout waiting for core halt on WFE/WFI under C_MASKINTS".to_string());
-        }
-        // Unmasked pending interrupt vectors into ISR instead of stepping the current instruction!
-        let next_pc = if !core.interrupts_masked {
-            if let Some(isr_pc) = core.pending_irq_pc.take() {
+        let (next_pc, delay) = {
+            let mut guard = self.state.lock().unwrap();
+            guard.swd_ops += 1;
+            let delay = guard.usb_roundtrip_delay;
+            let cur_pc = guard.cores[core_idx].regs.get(&15).copied().unwrap_or(0) & !1;
+            let b0 = guard.memory.get(&(cur_pc as u64)).copied().unwrap_or(0);
+            let b1 = guard.memory.get(&(cur_pc as u64 + 1)).copied().unwrap_or(0);
+            let b2 = guard.memory.get(&(cur_pc as u64 + 2)).copied().unwrap_or(0);
+            let b3 = guard.memory.get(&(cur_pc as u64 + 3)).copied().unwrap_or(0);
+            let hw1 = u16::from_le_bytes([b0, b1]);
+            let core = &mut guard.cores[core_idx];
+            // Hardware BPU v1/FPB re-traps at cur_pc if comparator at cur_pc was not disarmed!
+            if core.bp_ctrl_enabled && core.hw_comparators.contains(&Some(cur_pc as u64)) {
+                core.halted = true;
+                return Ok(cur_pc);
+            }
+            // Real ARM Cortex-M (`probe-rs` `armv6m::step` / `armv8m::step`) enters `CoreStatus::Sleeping`
+            // (`DHCSR.S_SLEEP = 1, S_HALT = 0`) and times out when stepping `WFE` (`0xBF20` / `0xF3AF_8002`)
+            // or `WFI` (`0xBF30` / `0xF3AF_8003`) with `DHCSR.C_MASKINTS = 1` (`WORM-LITHE-ENCHYTRAEID-678`).
+            let is_sleep_insn = ([b0, b1] == [0x20, 0xBF])
+                || ([b0, b1] == [0x30, 0xBF])
+                || ([b0, b1, b2, b3] == [0xAF, 0xF3, 0x02, 0x80])
+                || ([b0, b1, b2, b3] == [0xAF, 0xF3, 0x03, 0x80]);
+            if is_sleep_insn && core.interrupts_masked {
+                core.halted = false;
+                return Err("Timeout waiting for core halt on WFE/WFI under C_MASKINTS".to_string());
+            }
+            // Unmasked pending interrupt vectors into ISR instead of stepping the current instruction!
+            let next_pc = if !core.interrupts_masked && core.pending_irq_pc.is_some() {
+                let isr_pc = core.pending_irq_pc.take().unwrap();
                 core.regs.insert(14, 0xFFFF_FFF9);
                 isr_pc
+            } else if (hw1 & 0xF800) == 0x3800 {
+                // Thumb `SUBS Rd, #imm8`: updates Rd and Z flag (`xPSR` bit 30).
+                let rd = ((hw1 >> 8) & 0x7) as u16;
+                let imm8 = (hw1 & 0xFF) as u32;
+                let prev = core.regs.get(&rd).copied().unwrap_or(0);
+                let res = prev.wrapping_sub(imm8);
+                core.regs.insert(rd, res);
+                let mut xpsr = core.regs.get(&16).copied().unwrap_or(0x0100_0000);
+                if res == 0 {
+                    xpsr |= 1 << 30;
+                } else {
+                    xpsr &= !(1 << 30);
+                }
+                core.regs.insert(16, xpsr);
+                cur_pc.wrapping_add(2)
+            } else if (hw1 & 0xFF00) == 0xD100 {
+                // Thumb `BNE label` (`Z == 0`): signed 8-bit PC-relative branch.
+                let xpsr = core.regs.get(&16).copied().unwrap_or(0);
+                let z_set = (xpsr & (1 << 30)) != 0;
+                if !z_set {
+                    let off = ((hw1 as i8) as i32) * 2;
+                    (cur_pc as i64 + 4 + off as i64) as u32
+                } else {
+                    cur_pc.wrapping_add(2)
+                }
             } else {
                 cur_pc.wrapping_add(2)
-            }
-        } else {
-            cur_pc.wrapping_add(2)
+            };
+            core.regs.insert(15, next_pc);
+            core.halted = true;
+            (next_pc, delay)
         };
-        core.regs.insert(15, next_pc);
-        core.halted = true;
+        if let Some(d) = delay {
+            std::thread::sleep(d);
+        }
         Ok(next_pc)
+    }
+
+    fn run_masked_to_hw_breakpoint(
+        &mut self,
+        core_idx: usize,
+        slot_idx: usize,
+        target_pc: u32,
+    ) -> Result<Option<u32>, String> {
+        let (halted_pc, delay) = {
+            let mut guard = self.state.lock().unwrap();
+            // Arm + run + halt + clear = 2 USB round-trips on real probe-rs SWD hardware!
+            guard.swd_ops += 2;
+            let delay = guard.usb_roundtrip_delay;
+            let norm_target = (target_pc & !1) as u64;
+            guard.cores[core_idx].bp_ctrl_enabled = true;
+            guard.cores[core_idx].hw_comparators[slot_idx] = Some(norm_target);
+
+            for _ in 0..4096 {
+                let cur_pc = guard.cores[core_idx].regs.get(&15).copied().unwrap_or(0) & !1;
+                if guard.cores[core_idx].bp_ctrl_enabled
+                    && guard.cores[core_idx]
+                        .hw_comparators
+                        .contains(&Some(cur_pc as u64))
+                {
+                    break;
+                }
+                let b0 = guard.memory.get(&(cur_pc as u64)).copied().unwrap_or(0);
+                let b1 = guard.memory.get(&(cur_pc as u64 + 1)).copied().unwrap_or(0);
+                let hw1 = u16::from_le_bytes([b0, b1]);
+                let core = &mut guard.cores[core_idx];
+                let next_pc = if (hw1 & 0xF800) == 0x3800 {
+                    let rd = ((hw1 >> 8) & 0x7) as u16;
+                    let imm8 = (hw1 & 0xFF) as u32;
+                    let prev = core.regs.get(&rd).copied().unwrap_or(0);
+                    let res = prev.wrapping_sub(imm8);
+                    core.regs.insert(rd, res);
+                    let mut xpsr = core.regs.get(&16).copied().unwrap_or(0x0100_0000);
+                    if res == 0 {
+                        xpsr |= 1 << 30;
+                    } else {
+                        xpsr &= !(1 << 30);
+                    }
+                    core.regs.insert(16, xpsr);
+                    cur_pc.wrapping_add(2)
+                } else if (hw1 & 0xFF00) == 0xD100 {
+                    let xpsr = core.regs.get(&16).copied().unwrap_or(0);
+                    if (xpsr & (1 << 30)) == 0 {
+                        let off = ((hw1 as i8) as i32) * 2;
+                        (cur_pc as i64 + 4 + off as i64) as u32
+                    } else {
+                        cur_pc.wrapping_add(2)
+                    }
+                } else {
+                    cur_pc.wrapping_add(2)
+                };
+                core.regs.insert(15, next_pc);
+            }
+
+            guard.cores[core_idx].hw_comparators[slot_idx] = None;
+            guard.cores[core_idx].halted = true;
+            let landed = guard.cores[core_idx].regs.get(&15).copied().unwrap_or(0) & !1;
+            (landed, delay)
+        };
+        if let Some(d) = delay {
+            std::thread::sleep(d * 2);
+        }
+        Ok(Some(halted_pc))
     }
 
     fn set_interrupt_mask(&mut self, core_idx: usize, masked: bool) -> Result<(), String> {
@@ -251,6 +373,7 @@ impl ArmHardwareOps for SharedHwAdapter<'_> {
 struct MockDualCoreBackend {
     state: Arc<Mutex<SharedMockHardware>>,
     bp_mgr: ArmBreakpointManager,
+    sram_cache: HaltedSramCache,
 }
 
 impl MockDualCoreBackend {
@@ -282,11 +405,14 @@ impl MockDualCoreBackend {
             memory,
             core1_rearm_count: 0,
             non_halting_mem_ops: 0,
+            usb_roundtrip_delay: None,
+            swd_ops: 0,
         }));
         (
             Self {
                 state: Arc::clone(&shared),
                 bp_mgr: ArmBreakpointManager::new(&[4, 4], None),
+                sram_cache: HaltedSramCache::new(),
             },
             shared,
         )
@@ -324,17 +450,35 @@ impl DebugBackend for MockDualCoreBackend {
     }
 
     fn resume_core(&mut self, core_idx: usize) -> Result<(), String> {
+        self.sram_cache.clear();
         let mut hw = SharedHwAdapter { state: &self.state };
         let _ = self.bp_mgr.prepare_resume(&mut hw, core_idx);
         hw.raw_resume_core(core_idx)
     }
 
     fn step_core(&mut self, core_idx: usize) -> Result<u32, String> {
+        self.sram_cache.clear();
         if !self.core_halted(core_idx)? {
             let _ = self.halt_core(core_idx);
         }
         let mut hw = SharedHwAdapter { state: &self.state };
         self.bp_mgr.step_core(&mut hw, core_idx)
+    }
+
+    fn step_range_core(
+        &mut self,
+        core_idx: usize,
+        start_addr: u32,
+        end_addr: u32,
+        max_steps: usize,
+    ) -> Result<u32, String> {
+        self.sram_cache.clear();
+        if !self.core_halted(core_idx)? {
+            let _ = self.halt_core(core_idx);
+        }
+        let mut hw = SharedHwAdapter { state: &self.state };
+        self.bp_mgr
+            .step_range_core(&mut hw, core_idx, start_addr, end_addr, max_steps)
     }
 
     fn reset_and_halt_core(&mut self, core_idx: usize) -> Result<u32, String> {
@@ -379,12 +523,20 @@ impl DebugBackend for MockDualCoreBackend {
     }
 
     fn read_core_reg(&mut self, core_idx: usize, hw_reg_id: u16) -> Result<u32, String> {
-        let guard = self.state.lock().unwrap();
-        Ok(guard.cores[core_idx]
-            .regs
-            .get(&hw_reg_id)
-            .copied()
-            .unwrap_or(0))
+        let (val, delay) = {
+            let mut guard = self.state.lock().unwrap();
+            guard.swd_ops += 1;
+            let val = guard.cores[core_idx]
+                .regs
+                .get(&hw_reg_id)
+                .copied()
+                .unwrap_or(0);
+            (val, guard.usb_roundtrip_delay)
+        };
+        if let Some(d) = delay {
+            std::thread::sleep(d);
+        }
+        Ok(val)
     }
 
     fn write_core_reg(
@@ -412,7 +564,15 @@ impl DebugBackend for MockDualCoreBackend {
         addr: u64,
         buf: &mut [u8],
     ) -> Result<(), String> {
-        self.read_memory(core_idx, addr, buf)?;
+        let state = &self.state;
+        let hw_ro = SharedHwAdapter { state };
+        if !hw_ro.try_read_rom_bytes(addr, buf) {
+            self.sram_cache
+                .read_through(addr, buf, |line_addr, line_buf| {
+                    let mut hw = SharedHwAdapter { state };
+                    hw.raw_read_memory(core_idx, line_addr, line_buf)
+                })?;
+        }
         if let Some(table) = self.bp_mgr.cores.get(core_idx) {
             table.mask_memory_read(addr, buf);
         }
@@ -420,6 +580,7 @@ impl DebugBackend for MockDualCoreBackend {
     }
 
     fn write_memory(&mut self, core_idx: usize, addr: u64, data: &[u8]) -> Result<(), String> {
+        self.sram_cache.clear();
         let mut hw = SharedHwAdapter { state: &self.state };
         hw.raw_write_memory(core_idx, addr, data)
     }
@@ -2031,5 +2192,415 @@ fn test_xml_driven_expedited_registers_templated_memory_map_and_secondary_halt_d
         race_shared.lock().unwrap().cores[1].regs.get(&15).copied(),
         Some(CORE1_RESET_HANDLER_ADDR),
         "Core 1 must remain halted at Core1_Reset_Handler without stepping past it"
+    );
+}
+
+#[test]
+fn test_vscode_single_step_turnaround_under_500ms_with_usb_latency_and_rtt_contention() {
+    let (backend, shared) = MockDualCoreBackend::new();
+    const RANGE_START: u32 = 0x1000_2000;
+    const RANGE_END: u32 = 0x1000_2050;
+    const STACK_BASE: u64 = 0x2003_FFC0;
+
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.usb_roundtrip_delay = Some(Duration::from_micros(1500));
+        guard.cores[0].halted = true;
+        guard.cores[0].regs.insert(15, RANGE_START);
+        guard.cores[0].regs.insert(2, 64); // 64-iteration inline buffer-init loop (`128` dynamic loop steps)
+        guard.cores[0].regs.insert(13, STACK_BASE as u32);
+
+        // Seed [0x1000_2000 .. 0x1000_2050):
+        //   0x1000_2000: nop (0x46C0)
+        //   0x1000_2002: nop (0x46C0)
+        //   0x1000_2004: subs r2, #1 (0x3A01)
+        //   0x1000_2006: bne 0x1000_2004 (0xD1FD, offset = -6 -> PC+4-6 = 0x1000_2004)
+        //   0x1000_2008..0x1000_2050: 36 sequential Thumb `nop`s (0x46C0)
+        for addr in (RANGE_START..RANGE_END).step_by(2) {
+            let hw: u16 = match addr {
+                0x1000_2004 => 0x3A01,
+                0x1000_2006 => 0xD1FD,
+                _ => 0x46C0,
+            };
+            let le = hw.to_le_bytes();
+            guard.memory.insert(addr as u64, le[0]);
+            guard.memory.insert(addr as u64 + 1, le[1]);
+        }
+        // Seed 64 bytes of stack frame data in SRAM (`0x2003_FFC0..0x2004_0000`).
+        for off in 0..64u64 {
+            guard
+                .memory
+                .insert(STACK_BASE + off, (off as u8).wrapping_add(0x10));
+        }
+    }
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let config = DebugServerConfig {
+        bind_host: "127.0.0.1".to_string(),
+        gdb_core0_port: 0,
+        gdb_core1_port: Some(0),
+        rtt_bridge_port: Some(0),
+        halted_on_reset: true,
+        exec_file_path: None,
+        json_events: false,
+        log_file: None,
+    };
+    let handle =
+        start_debug_server_with_backend(backend, &config, shutdown).expect("start debug server");
+
+    let c0_addr = format!("127.0.0.1:{}", handle.gdb_core0_port);
+    let rtt_addr = format!("127.0.0.1:{}", handle.rtt_bridge_port.expect("rtt port"));
+
+    // Spawn a background `:50000` RTT poller mimicking `host_cli --gdb-bridge` contention.
+    let stop_rtt = Arc::new(AtomicBool::new(false));
+    let stop_rtt_bg = Arc::clone(&stop_rtt);
+    let rtt_thread = std::thread::spawn(move || {
+        let mut rtt_client = GdbClient::connect(&rtt_addr).expect("connect RTT bridge");
+        let mut word = [0u8; 4];
+        while !stop_rtt_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = rtt_client.read_mem(RTT_TEST_BLOCK_ADDR, &mut word);
+            let _ = rtt_client.read_mem(RTT_TEST_BLOCK_ADDR + 4, &mut word);
+        }
+    });
+
+    let mut stream = TcpStream::connect(&c0_addr).expect("connect Core 0 GDB");
+    stream.set_nodelay(true).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+
+    let send_rsp = |sock: &mut TcpStream, cmd: &str| -> String {
+        let pkt = format_rsp_packet(cmd);
+        sock.write_all(&pkt).unwrap();
+        sock.flush().unwrap();
+        let mut rx = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            let n = sock.read(&mut tmp).unwrap();
+            assert!(n > 0, "unexpected EOF waiting for reply to {cmd}");
+            rx.extend_from_slice(&tmp[..n]);
+            while let Some(frame) = extract_next_rsp_frame(&mut rx) {
+                if let RspFrame::Packet { payload, .. } = frame {
+                    return String::from_utf8(payload).unwrap();
+                }
+            }
+        }
+    };
+
+    assert_eq!(send_rsp(&mut stream, "QStartNoAckMode"), "OK");
+    let _ = send_rsp(&mut stream, "qXfer:features:read:target.xml:0,fff");
+    // Occupy 1 hardware FPB slot (leaving 3 free slots, matching breaking at `main` in VS Code).
+    assert_eq!(send_rsp(&mut stream, "Z1,10003000,2"), "OK");
+    assert_eq!(send_rsp(&mut stream, "?"), "S05");
+
+    // Measure a complete VS Code Cortex-Debug single-step turn:
+    // 1. `$vCont;r10002000,10002050` until `PC` reaches `RANGE_END` (`0x1000_2050`)
+    // 2. 24 piecemeal 4-byte stack/local SRAM reads (`-stack-list-frames` + `-stack-list-variables`)
+    let turn_start = std::time::Instant::now();
+    loop {
+        let stop_reply = send_rsp(
+            &mut stream,
+            &format!("vCont;r{:x},{:x}", RANGE_START, RANGE_END),
+        );
+        assert!(
+            stop_reply.starts_with("T05"),
+            "expected T05 expedited stop reply, got {stop_reply}"
+        );
+        let cur_pc = shared.lock().unwrap().cores[0]
+            .regs
+            .get(&15)
+            .copied()
+            .unwrap_or(0);
+        if cur_pc < RANGE_START || cur_pc >= RANGE_END {
+            assert_eq!(cur_pc, RANGE_END);
+            break;
+        }
+    }
+    for idx in 0..24u64 {
+        let addr = STACK_BASE + ((idx % 16) * 4);
+        let mem_reply = send_rsp(&mut stream, &format!("m{:x},4", addr));
+        assert_eq!(mem_reply.len(), 8);
+    }
+    let turn_elapsed = turn_start.elapsed();
+
+    stop_rtt.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = rtt_thread.join();
+    drop(stream);
+    handle.stop();
+
+    println!(
+        "VS Code single-step turn elapsed: {:?} (swd_ops={})",
+        turn_elapsed,
+        shared.lock().unwrap().swd_ops
+    );
+    assert!(
+        turn_elapsed < Duration::from_millis(350),
+        "Single-step turn took {:?} (>= 350ms; goal < 500ms)",
+        turn_elapsed
+    );
+
+    // Direct unit coverage for `analyze_thumb_range_step` (happy + sad cases) and `HaltedSramCache`:
+    // 1. Straight-line prefix stops right at `BL` (`0xF000_F804`) so `BL` is not skipped over.
+    let mut bl_block = Vec::new();
+    for _ in 0..5 {
+        bl_block.extend_from_slice(&0x46C0u16.to_le_bytes()); // 5 x `nop` (`10` bytes)
+    }
+    bl_block.extend_from_slice(&0xF000u16.to_le_bytes());
+    bl_block.extend_from_slice(&0xF804u16.to_le_bytes()); // `bl +8` at offset +10
+    bl_block.extend_from_slice(&0x46C0u16.to_le_bytes());
+    assert_eq!(
+        analyze_thumb_range_step(
+            ProcessorArch::Armv6m,
+            &bl_block,
+            0x1000_4000,
+            0x1000_4000,
+            0x1000_4010,
+            &[],
+        ),
+        Some(0x1000_400A),
+        "Expected straight-line fast-forward to stop right before BL instruction"
+    );
+
+    // 2. Active user breakpoint inside range prevents fast-forwarding past the breakpoint!
+    assert_eq!(
+        analyze_thumb_range_step(
+            ProcessorArch::Armv6m,
+            &bl_block,
+            0x1000_4000,
+            0x1000_4000,
+            0x1000_4010,
+            &[0x1000_4004],
+        ),
+        None
+    );
+
+    // 3. Unconditional self-spin `b .` (`0xE7FE`) without a loop guard is rejected (`None`).
+    let mut spin_block = Vec::new();
+    spin_block.extend_from_slice(&0xD001u16.to_le_bytes()); // `beq end` (`+6` -> 0x1000_5006)
+    spin_block.extend_from_slice(&0xE7FEu16.to_le_bytes()); // `b .` (infinite self-spin at +2)
+    spin_block.extend_from_slice(&0x46C0u16.to_le_bytes());
+    assert_eq!(
+        analyze_thumb_range_step(
+            ProcessorArch::Armv6m,
+            &spin_block,
+            0x1000_5000,
+            0x1000_5000,
+            0x1000_5006,
+            &[],
+        ),
+        None,
+        "Expected unguarded self-spin loop to be rejected from whole-range fast-forwarding"
+    );
+
+    // 4. `WFE` (`0xBF20`) inside range is never fast-forwarded across under `C_MASKINTS = 1`.
+    let mut wfe_block = Vec::new();
+    wfe_block.extend_from_slice(&0x46C0u16.to_le_bytes());
+    wfe_block.extend_from_slice(&0xBF20u16.to_le_bytes());
+    wfe_block.extend_from_slice(&0x46C0u16.to_le_bytes());
+    wfe_block.extend_from_slice(&0x46C0u16.to_le_bytes());
+    assert_eq!(
+        analyze_thumb_range_step(
+            ProcessorArch::Armv8m,
+            &wfe_block,
+            0x1000_6000,
+            0x1000_6000,
+            0x1000_6008,
+            &[],
+        ),
+        None
+    );
+
+    // 5. `HaltedSramCache` coalesces SRAM reads, invalidates on `clear()`, and never caches MMIO (`>= 0x4000_0000`).
+    let mut cache = HaltedSramCache::new();
+    let mut fetches = 0usize;
+    let mut word = [0u8; 4];
+    cache
+        .read_through(0x2000_1010, &mut word, |_addr, buf| {
+            fetches += 1;
+            buf.fill(0xAB);
+            Ok(())
+        })
+        .unwrap();
+    cache
+        .read_through(0x2000_1020, &mut word, |_addr, buf| {
+            fetches += 1;
+            buf.fill(0xCD);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        fetches, 1,
+        "Second SRAM read in same 256B line must hit cache"
+    );
+    assert_eq!(word, [0xAB; 4]);
+
+    cache
+        .read_through(0x4005_402C, &mut word, |_addr, buf| {
+            fetches += 1;
+            buf.copy_from_slice(&[1, 2, 3, 4]);
+            Ok(())
+        })
+        .unwrap();
+    cache
+        .read_through(0x4005_402C, &mut word, |_addr, buf| {
+            fetches += 1;
+            buf.copy_from_slice(&[5, 6, 7, 8]);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        fetches, 3,
+        "Peripheral MMIO reads must always bypass HaltedSramCache"
+    );
+    assert_eq!(word, [5, 6, 7, 8]);
+}
+
+#[test]
+fn test_isa_backend_and_arm_target_hooks_isolation() {
+    use host_debug::arm::{
+        CORTEX_M_DEMCR_ADDR, CORTEX_M_DEMCR_VC_CORERESET_MASK, CORTEX_M_DHCSR_ADDR,
+        CORTEX_M_DHCSR_DBGKEY_ENABLE,
+    };
+    use host_debug::targets::{
+        create_arm_target_hooks, SramCachePolicy, TargetCoreMmio, RP2040_FLASH_BASE_ADDR,
+        RP2040_TIMER_DBGPAUSE_ADDR, RP2040_TIMER_DBGPAUSE_CORE0_ONLY,
+    };
+    use host_debug::{HaltedSramCache, InstructionSetBackend, ProcessorArch, ThumbIsaBackend};
+    use std::collections::BTreeMap;
+
+    struct MockTargetMmio {
+        core_count: usize,
+        halted: Vec<bool>,
+        pcs: Vec<u32>,
+        mmio_words: BTreeMap<(usize, u64), u32>,
+        writes: Vec<(usize, u64, u32)>,
+        flushes: Vec<usize>,
+    }
+
+    impl TargetCoreMmio for MockTargetMmio {
+        fn core_count(&self) -> usize {
+            self.core_count
+        }
+        fn core_halted(&mut self, core_idx: usize) -> Result<bool, String> {
+            Ok(*self.halted.get(core_idx).unwrap_or(&false))
+        }
+        fn read_pc(&mut self, core_idx: usize) -> Result<u32, String> {
+            Ok(*self.pcs.get(core_idx).unwrap_or(&0))
+        }
+        fn read_word_32(&mut self, core_idx: usize, addr: u64) -> Result<u32, String> {
+            Ok(*self.mmio_words.get(&(core_idx, addr)).unwrap_or(&0))
+        }
+        fn write_word_32(&mut self, core_idx: usize, addr: u64, value: u32) -> Result<(), String> {
+            self.mmio_words.insert((core_idx, addr), value);
+            self.writes.push((core_idx, addr, value));
+            Ok(())
+        }
+        fn flush_core(&mut self, core_idx: usize) -> Result<(), String> {
+            self.flushes.push(core_idx);
+            Ok(())
+        }
+    }
+
+    // 1. Verify `ThumbIsaBackend` implements `InstructionSetBackend` across ARMv6-M and ARMv8-M.
+    let v6_isa = ThumbIsaBackend::new(ProcessorArch::Armv6m);
+    let v8_isa = ThumbIsaBackend::new(ProcessorArch::Armv8m);
+    assert_eq!(v6_isa.isa_name(), "thumb");
+    assert_eq!(v8_isa.isa_name(), "thumb2");
+    assert_eq!(v6_isa.software_breakpoint_opcode(), &[0x00, 0xBE]);
+    assert_eq!(v6_isa.decode_sleep_hint_len(&[0x20, 0xBF, 0, 0]), Some(2));
+    assert_eq!(
+        v8_isa.decode_sleep_hint_len(&[0xAF, 0xF3, 0x03, 0x80]),
+        Some(4)
+    );
+    // `MOVS r3, #42` (`0x232A`) stepped from `0x1000_0100` to `0x1000_0102` dirties `r3` + `xPSR`.
+    let dirty = v6_isa
+        .step_dirty_regs(
+            &[0x2A, 0x23, 0, 0],
+            0x1000_0100,
+            0x1000_0102,
+            Some(0x0100_0000),
+        )
+        .expect("16-bit MOVS must produce dirty summary");
+    assert_eq!(dirty.dirty_gpr_mask, 1 << 3);
+    assert!(dirty.dirty_status_reg);
+
+    // 2. Verify `Rp2040TargetHooks` configures `TIMER.DBGPAUSE`, releases Boot ROM Core 1, and tracks Boot ROM exit.
+    let mut rp_hooks = create_arm_target_hooks("rp2040");
+    assert_eq!(rp_hooks.target_kind(), "rp2040");
+    let mut mmio = MockTargetMmio {
+        core_count: 2,
+        halted: vec![true, true],
+        pcs: vec![0x1000_0200, 0x0000_00EE],
+        mmio_words: BTreeMap::from([
+            ((0, CORTEX_M_DEMCR_ADDR), CORTEX_M_DEMCR_VC_CORERESET_MASK),
+            ((1, CORTEX_M_DEMCR_ADDR), CORTEX_M_DEMCR_VC_CORERESET_MASK),
+        ]),
+        writes: Vec::new(),
+        flushes: Vec::new(),
+    };
+    rp_hooks.configure_debug_peripherals(&mut mmio);
+    assert_eq!(
+        mmio.mmio_words.get(&(0, RP2040_TIMER_DBGPAUSE_ADDR)),
+        Some(&RP2040_TIMER_DBGPAUSE_CORE0_ONLY)
+    );
+    assert_eq!(mmio.mmio_words.get(&(0, CORTEX_M_DEMCR_ADDR)), Some(&0));
+
+    assert!(rp_hooks.needs_bootrom_release_check_on_resume(0, 2));
+    rp_hooks.release_secondary_bootrom_if_halted(&mut mmio);
+    assert_eq!(
+        mmio.mmio_words.get(&(1, CORTEX_M_DHCSR_ADDR)),
+        Some(&CORTEX_M_DHCSR_DBGKEY_ENABLE),
+        "Core 1 halted in Mask Boot ROM (< 0x1000_0000) must be resumed cleanly"
+    );
+    assert!(!rp_hooks.needs_bootrom_release_check_on_resume(0, 2));
+
+    rp_hooks.observe_core_pc(1, RP2040_FLASH_BASE_ADDR + 0x100);
+    assert!(!rp_hooks.needs_bootrom_release_check_on_resume(0, 2));
+    rp_hooks.on_target_reset();
+    assert!(rp_hooks.needs_bootrom_release_check_on_resume(0, 2));
+
+    // 3. Verify `GenericCortexMTargetHooks` (e.g. `MCXN947`) does NOT touch RP2040 `TIMER.DBGPAUSE` or Boot ROM FIFO.
+    let mut generic_hooks = create_arm_target_hooks("MCXN947");
+    assert_eq!(generic_hooks.target_kind(), "generic_cortex_m");
+    assert!(!generic_hooks.needs_bootrom_release_check_on_resume(0, 2));
+    mmio.writes.clear();
+    mmio.mmio_words
+        .insert((0, CORTEX_M_DEMCR_ADDR), CORTEX_M_DEMCR_VC_CORERESET_MASK);
+    generic_hooks.configure_debug_peripherals(&mut mmio);
+    assert!(
+        !mmio
+            .writes
+            .iter()
+            .any(|&(_, addr, _)| addr == RP2040_TIMER_DBGPAUSE_ADDR),
+        "Generic Cortex-M hooks must never write RP2040 TIMER.DBGPAUSE"
+    );
+    assert_eq!(mmio.mmio_words.get(&(0, CORTEX_M_DEMCR_ADDR)), Some(&0));
+
+    // 4. Verify custom `SramCachePolicy` bounds enforcement in `HaltedSramCache`.
+    let mut custom_cache = HaltedSramCache::with_policy(SramCachePolicy {
+        sram_start: 0x2000_0000,
+        sram_end: 0x2004_2000,
+        line_bytes: 64,
+        ttl_ms: 200,
+    });
+    let mut custom_fetches = 0usize;
+    let mut sample = [0u8; 4];
+    custom_cache
+        .read_through(0x2004_2000, &mut sample, |_, b| {
+            custom_fetches += 1;
+            b.fill(0x5A);
+            Ok(())
+        })
+        .unwrap();
+    custom_cache
+        .read_through(0x2004_2000, &mut sample, |_, b| {
+            custom_fetches += 1;
+            b.fill(0x5A);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        custom_fetches, 2,
+        "Reads outside target SramCachePolicy.sram_end must bypass cache"
     );
 }

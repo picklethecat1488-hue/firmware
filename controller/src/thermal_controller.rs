@@ -5,7 +5,6 @@
 use crate::tracing::{self, controller_context};
 use crate::types::ThermalState;
 use crate::{Sender, TelemetrySender, ThermalReader, ThermalReceiver};
-use core::fmt::Write as _;
 use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, RawMutex};
 use embassy_sync::mutex::Mutex;
 use model::interfaces::TemperatureSensor;
@@ -164,7 +163,7 @@ impl<'a, M: RawMutex, B: TemperatureSensor, const SYS_CAP: usize>
                             .try_send(crate::types::ThermalUpdateAction::AlertTriggered)
                             .is_err()
                         {
-                            panic!("failed to send thermal alert");
+                            platform::target_panic!("failed to send thermal alert");
                         }
                         #[cfg(all(target_arch = "arm", target_os = "none"))]
                         defmt::error!(
@@ -304,16 +303,16 @@ pub async fn handle_thermal_cli<
     resolver: &impl crate::ShellDeviceResolver<C>,
     subcommand: Option<ThermalSubcommand>,
     writer: &mut embedded_cli::writer::Writer<'_, W, E>,
-) -> Result<(), &'static str> {
-    let cmd = subcommand.ok_or("Missing thermal subcommand")?;
+) -> Result<(), platform::cli::DefStr> {
+    let cmd = subcommand.ok_or(platform::def_str!("Missing thermal subcommand"))?;
 
     match cmd {
         ThermalSubcommand::Status => {
             let thermal_ctrl = resolver.resolve_thermal(None)?;
             let temp = thermal_ctrl
                 .read_temperature()
-                .map_err(|_| "Direct thermal reading failed")?;
-            let _ = core::writeln!(
+                .map_err(|_| platform::def_str!("Direct thermal reading failed"))?;
+            platform::cli_writeln!(
                 writer,
                 "\r\nDirect thermal reading (ThermalController): {}.{:03} C",
                 temp / 1000,
@@ -325,11 +324,11 @@ pub async fn handle_thermal_cli<
             let sensor = resolver.resolve_temp_sensor(None)?;
             let temp = sensor
                 .read_temperature_milli_c()
-                .map_err(|_| "Direct system temperature reading failed")?;
+                .map_err(|_| platform::def_str!("Direct system temperature reading failed"))?;
             platform::tracing::trace_sensor_report(&model::telemetry::TelemetryRecord::Thermal(
                 model::types::ThermalStatus::TempOverheating(temp, false),
             ));
-            let _ = core::writeln!(
+            platform::cli_writeln!(
                 writer,
                 "\r\nDirect system temperature reading (RP2040): {}.{:03} C",
                 temp / 1000,
@@ -427,8 +426,9 @@ impl<MutexRaw: RawMutex + 'static> crate::Periodic for ThermalFeatureConfig<Mute
         if let Some(ref thermal_tx) = self.thermal_tx {
             let res = thermal_tx.try_send(ThermalCommand::SetInterval(interval));
             #[cfg(all(target_arch = "arm", target_os = "none"))]
-            res.map_err(|_| "TrySendError")
-                .expect("Failed to send periodic interval to thermal controller");
+            if res.is_err() {
+                platform::target_panic!("Failed to send periodic interval to thermal controller");
+            }
             #[cfg(not(all(target_arch = "arm", target_os = "none")))]
             let _ = res;
         }

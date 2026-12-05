@@ -10,6 +10,9 @@ extern crate self as platform;
 pub mod cli;
 
 #[doc(hidden)]
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+pub use defmt;
+#[doc(hidden)]
 pub use embedded_cli;
 #[doc(hidden)]
 pub use embedded_io;
@@ -23,10 +26,6 @@ pub mod panic_handler;
 pub mod flash;
 
 pub use flash::SharedFlashMutex;
-
-/// SWD Real-Time Transfer (RTT) logging backend.
-#[path = "system/rtt.rs"]
-pub mod rtt;
 
 #[doc(hidden)]
 #[path = "telemetry/logger.rs"]

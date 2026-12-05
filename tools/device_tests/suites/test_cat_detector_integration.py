@@ -106,9 +106,18 @@ async def test_host_fs_transfer_and_metadata_checksum(host: AsyncHostSessionClie
     assert board_info is not None and board_info.matches_target
 
     repo_root = Path(__file__).resolve().parents[3]
-    src_rel = "board/board.toml"
+    src_rel = "target/_host_fs_src.toml"
     dst_rel = "target/_host_fs_roundtrip.toml"
+    src_local = repo_root / src_rel
     dst_local = repo_root / dst_rel
+    src_local.parent.mkdir(parents=True, exist_ok=True)
+    expected_payload = (
+        "# host_fs round-trip fixture (< 4 KB sequential-storage sector limit)\n"
+        "[roundtrip]\n"
+        'board_type = "rp2040_flash_2mb"\n'
+        'streams = ["defmt", "cli"]\n'
+    )
+    src_local.write_text(expected_payload, encoding="utf-8")
     if dst_local.exists():
         dst_local.unlink()
 
@@ -120,9 +129,10 @@ async def test_host_fs_transfer_and_metadata_checksum(host: AsyncHostSessionClie
     assert "rp2040_flash_2mb" in cat_out, cat_out
 
     await host.fs("cp", ["dev:_host_fs_test.toml", dst_rel])
-    if dst_local.exists():
-        assert dst_local.read_text(encoding="utf-8") == (repo_root / src_rel).read_text(encoding="utf-8")
-        dst_local.unlink()
+    assert dst_local.exists(), f"Expected round-trip file at {dst_local}"
+    assert dst_local.read_text(encoding="utf-8") == expected_payload
+    dst_local.unlink()
+    src_local.unlink()
 
     await host.fs("rm", ["_host_fs_test.toml"])
 
@@ -156,7 +166,11 @@ async def test_system_activity_async_log_watcher(host: AsyncHostSessionClient) -
 )
 async def test_dual_core_gdb_reset_handler_to_loc(host: AsyncHostSessionClient) -> None:
     """Verify breaking at `Reset_Handler` -> Rust LOC on Core 0 and `Core1_Reset_Handler` -> Rust LOC on Core 1 via `host_debug`."""
-    core0_loc_spec = "app/src/cat_detector_shell.rs:101"
+    repo_root = Path(__file__).resolve().parents[3]
+    shell_lines = (repo_root / "app" / "src" / "cat_detector_shell.rs").read_text(encoding="utf-8").splitlines()
+    fs_cfg_lineno = next(idx for idx, line in enumerate(shell_lines, start=1) if "app::get_filesystem_config()" in line)
+    init_wire_lineno = next(idx for idx, line in enumerate(shell_lines, start=1) if "init_wire_runtime();" in line)
+    core0_loc_spec = f"app/src/cat_detector_shell.rs:{fs_cfg_lineno}"
     core1_loc_spec = "app/src/cat_detector.rs:181"
 
     prior_status = await host.get_status()
@@ -302,11 +316,13 @@ async def test_dual_core_gdb_reset_handler_to_loc(host: AsyncHostSessionClient) 
                 "-ex",
                 "maintenance flush register-cache",
                 "-ex",
-                "hbreak app/src/cat_detector_shell.rs:61",
+                f"hbreak app/src/cat_detector_shell.rs:{init_wire_lineno}",
                 "-ex",
                 "continue",
+                "-ex",
+                "step",
             ]
-            for _ in range(10):
+            for _ in range(9):
                 gdb_step_args.extend(["-ex", "next"])
             gdb_step_args.extend(
                 [
@@ -339,7 +355,9 @@ async def test_dual_core_gdb_reset_handler_to_loc(host: AsyncHostSessionClient) 
             step_elapsed = time.monotonic() - step_t0
             step_combined = f"{step_proc.stdout}\n{step_proc.stderr}"
             assert step_proc.returncode == 0, step_combined
-            assert step_elapsed < 30.0, f"10 single steps took {step_elapsed:.2f}s (>= 30s):\n{step_combined}"
+            assert step_elapsed < 10.0, (
+                f"12 single steps + attach/reset took {step_elapsed:.2f}s (>= 10s):\n{step_combined}"
+            )
             assert "Remote failure reply" not in step_combined, step_combined
             assert "Remote replied unexpectedly" not in step_combined, step_combined
     finally:
