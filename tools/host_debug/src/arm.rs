@@ -500,6 +500,48 @@ pub trait ArmHardwareOps {
     fn release_secondary_bootrom_if_halted(&mut self) {}
 }
 
+/// Default architectural FPB instruction comparator count on ARMv6-M (`DDI 0419E` §C1.7.1 `FP_CTRL`).
+pub const DEFAULT_ARMV6M_FPB_UNITS: usize = 4;
+
+/// Default architectural FPB instruction comparator count on ARMv7-M / ARMv8-M (`DDI 0403E` / `DDI 0553B`).
+pub const DEFAULT_ARMV7M_ARMV8M_FPB_UNITS: usize = 8;
+
+/// Return the architectural fallback FPB comparator count when `FP_CTRL.NUM_CODE` is unpowered or `0`.
+pub const fn default_arm_hw_breakpoint_units(arch: ProcessorArch) -> usize {
+    match arch {
+        ProcessorArch::Armv6m => DEFAULT_ARMV6M_FPB_UNITS,
+        ProcessorArch::Armv7m | ProcessorArch::Armv8m => DEFAULT_ARMV7M_ARMV8M_FPB_UNITS,
+    }
+}
+
+/// Normalize a probed `FP_CTRL.NUM_CODE` count (`available_breakpoint_units()`), substituting
+/// [`default_arm_hw_breakpoint_units`] whenever `FP_CTRL` faults (`Err`) or reads as `0`
+/// (which occurs on ARMv6-M / RP2040 after `PSM` reset while `DHCSR.C_DEBUGEN == 0`).
+pub fn resolve_arm_hw_breakpoint_units<E>(arch: ProcessorArch, probed: Result<u32, E>) -> usize {
+    match probed {
+        Ok(units) if units > 0 => units as usize,
+        _ => default_arm_hw_breakpoint_units(arch),
+    }
+}
+
+/// Assert `DHCSR.C_DEBUGEN = 1` on `core_idx` (preserving `S_HALT`) so `FP_CTRL` is powered before reading `NUM_CODE`.
+pub fn ensure_core_debug_enabled_for_fpb<M: crate::targets::TargetCoreMmio + ?Sized>(
+    mmio: &mut M,
+    core_idx: usize,
+) {
+    if let Ok(dhcsr) = mmio.read_word_32(core_idx, CORTEX_M_DHCSR_ADDR) {
+        if (dhcsr & 1) == 0 {
+            let dhcsr_enable = if (dhcsr & CORTEX_M_DHCSR_S_HALT_MASK) != 0 {
+                CORTEX_M_DHCSR_DBGKEY_HALT
+            } else {
+                CORTEX_M_DHCSR_DBGKEY_ENABLE
+            };
+            let _ = mmio.write_word_32(core_idx, CORTEX_M_DHCSR_ADDR, dhcsr_enable);
+            let _ = mmio.flush_core(core_idx);
+        }
+    }
+}
+
 /// Per-core ARM Cortex-M hardware FPB comparator and SRAM `BKPT #0` software breakpoint table.
 #[derive(Clone, Debug)]
 pub struct ArmCoreBreakpoints {
@@ -510,10 +552,16 @@ pub struct ArmCoreBreakpoints {
 }
 
 impl ArmCoreBreakpoints {
-    /// Construct a new ARM per-core breakpoint table with `hw_unit_count` hardware comparator slots.
+    /// Construct a new ARM per-core breakpoint table with `hw_unit_count` hardware comparator slots
+    /// (substituting [`DEFAULT_ARMV6M_FPB_UNITS`] if `hw_unit_count == 0`).
     pub fn new(hw_unit_count: usize) -> Self {
+        let effective_units = if hw_unit_count == 0 {
+            DEFAULT_ARMV6M_FPB_UNITS
+        } else {
+            hw_unit_count
+        };
         Self {
-            hw_slots: vec![None; hw_unit_count],
+            hw_slots: vec![None; effective_units],
             sw_ram_patches: BTreeMap::new(),
         }
     }
@@ -1766,8 +1814,20 @@ pub mod probe_backend {
                     .core(0)
                     .map_err(|e| format!("Failed to inspect Core 0: {:?}", e))?;
                 let arch = map_probe_core_type(core0.core_type())?;
+                if let Ok(dhcsr) = core0.read_word_32(CORTEX_M_DHCSR_ADDR) {
+                    if (dhcsr & 1) == 0 {
+                        let dhcsr_enable = if (dhcsr & CORTEX_M_DHCSR_S_HALT_MASK) != 0 {
+                            CORTEX_M_DHCSR_DBGKEY_HALT
+                        } else {
+                            CORTEX_M_DHCSR_DBGKEY_ENABLE
+                        };
+                        let _ = core0.write_word_32(CORTEX_M_DHCSR_ADDR, dhcsr_enable);
+                        let _ = core0.flush();
+                    }
+                }
                 let has_fpu = core0.fpu_support().unwrap_or(false);
-                let units = core0.available_breakpoint_units().unwrap_or(4) as usize;
+                let units =
+                    resolve_arm_hw_breakpoint_units(arch, core0.available_breakpoint_units());
                 (arch, has_fpu, units)
             };
             core_archs.push(core0_arch);
@@ -1777,10 +1837,7 @@ pub mod probe_backend {
 
             for &(idx, core_type) in listed_cores.iter().skip(1) {
                 let arch = map_probe_core_type(core_type)?;
-                let default_units = match arch {
-                    ProcessorArch::Armv6m => 4,
-                    ProcessorArch::Armv7m | ProcessorArch::Armv8m => 8,
-                };
+                let default_units = default_arm_hw_breakpoint_units(arch);
                 // Secondary cores may be held in hardware reset at attach/reset time; avoid
                 // sending SWD Multidrop TARGETSEL right after reset, or fall back cleanly if
                 // the secondary core DAP is not yet powered up.
@@ -1788,11 +1845,22 @@ pub mod probe_backend {
                     (false, core0_units.min(default_units))
                 } else {
                     let inspected = with_session_core(&mut session, idx, |sec_core| {
+                        if let Ok(dhcsr) = sec_core.read_word_32(CORTEX_M_DHCSR_ADDR) {
+                            if (dhcsr & 1) == 0 {
+                                let dhcsr_enable = if (dhcsr & CORTEX_M_DHCSR_S_HALT_MASK) != 0 {
+                                    CORTEX_M_DHCSR_DBGKEY_HALT
+                                } else {
+                                    CORTEX_M_DHCSR_DBGKEY_ENABLE
+                                };
+                                let _ = sec_core.write_word_32(CORTEX_M_DHCSR_ADDR, dhcsr_enable);
+                                let _ = sec_core.flush();
+                            }
+                        }
                         let fpu = sec_core.fpu_support().unwrap_or(false);
-                        let u = sec_core
-                            .available_breakpoint_units()
-                            .unwrap_or(default_units as u32)
-                            as usize;
+                        let u = resolve_arm_hw_breakpoint_units(
+                            arch,
+                            sec_core.available_breakpoint_units(),
+                        );
                         Ok((fpu, u))
                     });
                     let _ = session.core(0);

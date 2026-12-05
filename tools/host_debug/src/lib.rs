@@ -24,8 +24,10 @@ pub use arch::{
 };
 pub use arm::{
     are_hw_breakpoint_registers_armed, build_arm_cortex_m_memory_regions,
-    build_arm_cortex_m_register_layout, ArmBreakpointManager, ArmCoreBreakpoints, ArmHardwareOps,
-    HaltedSramCache,
+    build_arm_cortex_m_register_layout, default_arm_hw_breakpoint_units,
+    ensure_core_debug_enabled_for_fpb, resolve_arm_hw_breakpoint_units, ArmBreakpointManager,
+    ArmCoreBreakpoints, ArmHardwareOps, HaltedSramCache, DEFAULT_ARMV6M_FPB_UNITS,
+    DEFAULT_ARMV7M_ARMV8M_FPB_UNITS,
 };
 pub use isa::{
     analyze_thumb_range_step, decode_arm_thumb_sleep_hint_len, supports_arm_hw_breakpoint_at,

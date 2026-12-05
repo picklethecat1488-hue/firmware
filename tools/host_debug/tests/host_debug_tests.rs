@@ -2604,3 +2604,99 @@ fn test_isa_backend_and_arm_target_hooks_isolation() {
         "Reads outside target SramCachePolicy.sram_end must bypass cache"
     );
 }
+
+#[test]
+fn test_worm_muddy_miner_676_zero_probed_fpb_units_after_reset() {
+    use host_debug::arm::{
+        CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_ENABLE, CORTEX_M_DHCSR_DBGKEY_HALT,
+        CORTEX_M_DHCSR_S_HALT_MASK,
+    };
+    use host_debug::{
+        default_arm_hw_breakpoint_units, ensure_core_debug_enabled_for_fpb,
+        resolve_arm_hw_breakpoint_units, TargetCoreMmio,
+    };
+
+    // 1. `resolve_arm_hw_breakpoint_units` must fall back to architectural FPB counts when
+    //    `FP_CTRL` reads `Ok(0)` (under `DHCSR.C_DEBUGEN == 0` after RP2040 `PSM` reset) or `Err`.
+    assert_eq!(default_arm_hw_breakpoint_units(ProcessorArch::Armv6m), 4);
+    assert_eq!(default_arm_hw_breakpoint_units(ProcessorArch::Armv8m), 8);
+    assert_eq!(
+        resolve_arm_hw_breakpoint_units::<&str>(ProcessorArch::Armv6m, Ok(0)),
+        4
+    );
+    assert_eq!(
+        resolve_arm_hw_breakpoint_units::<&str>(ProcessorArch::Armv8m, Ok(0)),
+        8
+    );
+    assert_eq!(
+        resolve_arm_hw_breakpoint_units::<&str>(ProcessorArch::Armv6m, Err("DapFault")),
+        4
+    );
+    assert_eq!(
+        resolve_arm_hw_breakpoint_units::<&str>(ProcessorArch::Armv8m, Ok(6)),
+        6
+    );
+
+    // 2. `ensure_core_debug_enabled_for_fpb` must assert `C_DEBUGEN = 1` without halting a running core,
+    //    and preserve `C_HALT = 1` when the core is already halted (`S_HALT != 0`).
+    struct FpbProbeMmio {
+        dhcsr: [u32; 2],
+        flushed: Vec<usize>,
+    }
+    impl TargetCoreMmio for FpbProbeMmio {
+        fn core_count(&self) -> usize {
+            2
+        }
+        fn core_halted(&mut self, idx: usize) -> Result<bool, String> {
+            Ok((self.dhcsr[idx] & CORTEX_M_DHCSR_S_HALT_MASK) != 0)
+        }
+        fn read_pc(&mut self, _idx: usize) -> Result<u32, String> {
+            Ok(RESET_HANDLER_ADDR)
+        }
+        fn read_word_32(&mut self, idx: usize, addr: u64) -> Result<u32, String> {
+            assert_eq!(addr, CORTEX_M_DHCSR_ADDR);
+            Ok(self.dhcsr[idx])
+        }
+        fn write_word_32(&mut self, idx: usize, addr: u64, value: u32) -> Result<(), String> {
+            assert_eq!(addr, CORTEX_M_DHCSR_ADDR);
+            self.dhcsr[idx] = value;
+            Ok(())
+        }
+        fn flush_core(&mut self, idx: usize) -> Result<(), String> {
+            self.flushed.push(idx);
+            Ok(())
+        }
+    }
+    let mut probe_mmio = FpbProbeMmio {
+        dhcsr: [0, CORTEX_M_DHCSR_S_HALT_MASK],
+        flushed: Vec::new(),
+    };
+    ensure_core_debug_enabled_for_fpb(&mut probe_mmio, 0);
+    ensure_core_debug_enabled_for_fpb(&mut probe_mmio, 1);
+    assert_eq!(probe_mmio.dhcsr[0], CORTEX_M_DHCSR_DBGKEY_ENABLE);
+    assert_eq!(probe_mmio.dhcsr[1], CORTEX_M_DHCSR_DBGKEY_HALT);
+    assert_eq!(probe_mmio.flushed, vec![0, 1]);
+
+    // 3. Even if `ArmBreakpointManager::new` is given `&[0, 0]`, both cores allocate 4 FPB slots
+    //    so `$Z1,1000eb14,2` succeeds with `OK` rather than returning `E0E` and wedging Cortex-Debug.
+    let (mut backend, shared) = MockDualCoreBackend::new();
+    backend.bp_mgr = ArmBreakpointManager::new(&[0, 0], Some(CORE1_RESET_HANDLER_ADDR as u64));
+
+    let mut c0_handler = RspCoreHandler::new(0, backend.core_register_layout(0), None);
+    let mut c1_handler = RspCoreHandler::new(1, backend.core_register_layout(1), None);
+
+    assert_eq!(
+        c0_handler.handle_packet(b"Z1,1000eb14,2", &mut backend),
+        RspAction::status(RspReplyCode::Ok),
+        "Core 0 must allocate FPB comparators even when post-reset FP_CTRL initially probed 0 units"
+    );
+    assert_eq!(
+        c1_handler.handle_packet(b"Z1,1000eb14,2", &mut backend),
+        RspAction::status(RspReplyCode::Ok),
+        "Core 1 must allocate FPB comparators even when post-reset FP_CTRL initially probed 0 units"
+    );
+    assert_eq!(
+        shared.lock().unwrap().cores[0].hw_comparators[0],
+        Some(0x1000_eb14)
+    );
+}

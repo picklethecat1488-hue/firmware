@@ -106,10 +106,8 @@ async def test_host_fs_transfer_and_metadata_checksum(host: AsyncHostSessionClie
     assert board_info is not None and board_info.matches_target
 
     repo_root = Path(__file__).resolve().parents[3]
-    src_rel = "target/_host_fs_src.toml"
-    dst_rel = "target/_host_fs_roundtrip.toml"
-    src_local = repo_root / src_rel
-    dst_local = repo_root / dst_rel
+    src_local = repo_root / "target/_host_fs_src.toml"
+    dst_local = repo_root / "target/_host_fs_roundtrip.toml"
     src_local.parent.mkdir(parents=True, exist_ok=True)
     expected_payload = (
         "# host_fs round-trip fixture (< 4 KB sequential-storage sector limit)\n"
@@ -121,14 +119,14 @@ async def test_host_fs_transfer_and_metadata_checksum(host: AsyncHostSessionClie
     if dst_local.exists():
         dst_local.unlink()
 
-    await host.fs("cp", [src_rel, "dev:_host_fs_test.toml"])
+    await host.fs("cp", [str(src_local), "dev:_host_fs_test.toml"])
     ls_out = await host.fs("ls")
     assert "_host_fs_test.toml" in ls_out, ls_out
 
     cat_out = await host.fs("cat", ["_host_fs_test.toml"])
     assert "rp2040_flash_2mb" in cat_out, cat_out
 
-    await host.fs("cp", ["dev:_host_fs_test.toml", dst_rel])
+    await host.fs("cp", ["dev:_host_fs_test.toml", str(dst_local)])
     assert dst_local.exists(), f"Expected round-trip file at {dst_local}"
     assert dst_local.read_text(encoding="utf-8") == expected_payload
     dst_local.unlink()
