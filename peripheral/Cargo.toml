@@ -5,7 +5,8 @@ edition = "2021"
 license.workspace = true
 
 [features]
-default = []
+default = ["deferred-strings"]
+deferred-strings = ["platform/deferred-strings", "rp2040/deferred-strings"]
 mock = []
 trace-perf = ["platform/trace-perf", "dep:tracing-defmt"]
 trace-sensors = ["platform/trace-sensors"]
@@ -22,7 +23,7 @@ embedded-hal = "1.0.0"
 embedded-hal-async = "1.0.0"
 model = { path = "../model" }
 embedded-storage = "0.3"
-platform = { path = "../platform" }
+platform = { path = "../platform", default-features = false }
 embassy-time = "0.4.0"
 smart-leds-trait = "0.2.1"
 fixed = "1.31.0"
@@ -32,17 +33,17 @@ embassy-futures = "0.1.0"
 pio = "0.2"
 
 [dev-dependencies]
-peripheral = { path = ".", features = ["mock"] }
+peripheral = { path = ".", default-features = false, features = ["mock"] }
 
 [target.'cfg(all(target_arch = "arm", target_os = "none"))'.dependencies]
 defmt = "0.3"
 
 [target.thumbv6m-none-eabi.dependencies]
 embassy-rp = { version = "0.3.0", features = ["rp2040", "defmt"] }
-rp2040 = { path = "../platform/src/rp2040" }
+rp2040 = { path = "../platform/src/rp2040", default-features = false }
 
 [target.'cfg(not(all(target_arch = "arm", target_os = "none")))'.dependencies]
-rp2040 = { path = "../platform/src/rp2040" }
+rp2040 = { path = "../platform/src/rp2040", default-features = false }
 
 [target.'cfg(not(all(target_arch = "arm", target_os = "none")))'.dev-dependencies]
 embassy-executor = { version = "0.7.0", features = ["arch-std", "executor-thread", "task-arena-size-1048576"] }

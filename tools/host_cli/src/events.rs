@@ -200,6 +200,22 @@ pub fn extract_defmt_level(plain_line: &str) -> &'static str {
     "INFO"
 }
 
+/// Convert a decoded `defmt::println!` payload (`frame.level().is_none()`) into [`HostCliEvent::CliOutput`] events.
+///
+/// Splits multi-line payloads (such as welcome banners and table rows) on `\n`, strips `\r` and
+/// ANSI erase-line redraw markers, and omits blank lines to match [`CliChunkParser`] semantics.
+pub fn decode_defmt_println_to_cli_events(msg: &str) -> Vec<HostCliEvent> {
+    let mut events = Vec::new();
+    for raw_line in msg.split('\n') {
+        let cleaned = raw_line.trim_matches('\r').replace(ANSI_CLEAR_LINE, "");
+        if cleaned.trim().is_empty() {
+            continue;
+        }
+        events.push(HostCliEvent::CliOutput { text: cleaned });
+    }
+    events
+}
+
 /// Inspect a decoded `defmt` frame for shell command completion markers.
 pub fn detect_shell_completion_event(
     plain_line: &str,

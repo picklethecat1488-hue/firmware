@@ -4,7 +4,6 @@
 
 use crate::telemetry_controller::MotorTelemetryClient;
 use crate::{MotorReader, MotorReceiver, MotorWriter, TelemetrySender};
-use core::fmt::Write as _;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::raw::RawMutex;
 use model::calibration::Calibration;
@@ -203,7 +202,6 @@ where
     <M as Motor>::Error: ToPeripheralError,
     <M as Tickable>::Error: ToPeripheralError,
     <C as PowerSensor>::Error: ToPeripheralError,
-    <S as SpeedSensor>::Error: core::fmt::Debug,
 {
     /// Creates a new motor controller managing the specified motor, current sensor, and speed sensor
     /// using default canonical safety limits (2500 mA maximum current).
@@ -958,6 +956,7 @@ pub struct SendSignalPtr(
 unsafe impl Send for SendSignalPtr {}
 unsafe impl Sync for SendSignalPtr {}
 
+#[cfg(not(all(target_arch = "arm", target_os = "none")))]
 impl core::fmt::Debug for SendSignalPtr {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "SendSignalPtr({:p})", self.0)
@@ -973,6 +972,7 @@ pub struct SendSignalU32Ptr(
 unsafe impl Send for SendSignalU32Ptr {}
 unsafe impl Sync for SendSignalU32Ptr {}
 
+#[cfg(not(all(target_arch = "arm", target_os = "none")))]
 impl core::fmt::Debug for SendSignalU32Ptr {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "SendSignalU32Ptr({:p})", self.0)
@@ -1005,7 +1005,6 @@ where
     <M as Motor>::Error: ToPeripheralError,
     <M as Tickable>::Error: ToPeripheralError,
     <C as PowerSensor>::Error: ToPeripheralError,
-    <S as SpeedSensor>::Error: core::fmt::Debug,
 {
     const CALIBRATION_FILE_NAME: &'static str = MOTOR_CALIBRATION_FILE_NAME;
     type Store = model::calibration::MotorCalibration;
@@ -1034,7 +1033,6 @@ where
     <C as PowerSensor>::Error: ToPeripheralError,
     <M as Motor>::Error: ToPeripheralError,
     <M as Tickable>::Error: ToPeripheralError,
-    <S as SpeedSensor>::Error: core::fmt::Debug,
 {
     async fn read_motor_current_ma(&mut self) -> Result<i32, PeripheralError> {
         self.read_torque_ma().await
@@ -1054,7 +1052,6 @@ where
     <C as PowerSensor>::Error: ToPeripheralError,
     <M as Motor>::Error: ToPeripheralError,
     <M as Tickable>::Error: ToPeripheralError,
-    <S as SpeedSensor>::Error: core::fmt::Debug,
 {
     async fn set_motor_speed(&mut self, speed: i8) -> Result<(), PeripheralError> {
         let motor_speed = MotorSpeed::new(speed).ok_or(PeripheralError::InvalidConfiguration)?;
@@ -1095,6 +1092,13 @@ impl<'a> embedded_cli::arguments::FromArgument<'a> for MotorCalState {
             "overload" => Ok(MotorCalState::Overload),
             _ => Err(embedded_cli::arguments::FromArgumentError {
                 value: arg,
+                #[cfg(all(target_arch = "arm", target_os = "none", feature = "deferred-strings"))]
+                expected: "",
+                #[cfg(not(all(
+                    target_arch = "arm",
+                    target_os = "none",
+                    feature = "deferred-strings"
+                )))]
                 expected: "one of 'empty', 'low', 'high', or 'overload'",
             }),
         }
@@ -1137,102 +1141,107 @@ pub async fn handle_motor_cli<
     arg3: Option<&str>,
     partition_name: Option<&str>,
     writer: &mut embedded_cli::writer::Writer<'_, W, E>,
-) -> Result<(), &'static str> {
+) -> Result<(), platform::cli::DefStr> {
     let motor_ctrl = resolver.resolve_motor_ctrl(None)?;
     let mut fs_buf = resolver.lock_fs_buffer()?;
     let fs_buf_static = unsafe { fs_buf.as_static_mut() };
 
-    let cmd = subcommand.ok_or("Missing motor subcommand")?;
+    let cmd = subcommand.ok_or(platform::def_str!("Missing motor subcommand"))?;
 
     match cmd {
         MotorSubcommand::Speed => {
-            let speed_str = arg1.ok_or("Missing speed parameter")?;
+            let speed_str = arg1.ok_or(platform::def_str!("Missing speed parameter"))?;
             let speed = speed_str
                 .parse::<i8>()
-                .map_err(|_| "Invalid speed parameter")?;
+                .map_err(|_| platform::def_str!("Invalid speed parameter"))?;
             motor_ctrl
                 .set_motor_speed(speed)
                 .await
-                .map_err(|_| "Failed to set motor speed")?;
+                .map_err(|_| platform::def_str!("Failed to set motor speed"))?;
             let current = motor_ctrl
                 .read_motor_current_ma()
                 .await
-                .map_err(|_| "Failed to read motor current")?;
-            let _ = core::writeln!(writer, "\r\nMotor current: {} mA", current);
+                .map_err(|_| platform::def_str!("Failed to read motor current"))?;
+            platform::cli_writeln!(writer, "\r\nMotor current: {} mA", current);
             Ok(())
         }
         MotorSubcommand::RpmSpeed => {
-            let rpm_str = arg1.ok_or("Missing RPM parameter")?;
+            let rpm_str = arg1.ok_or(platform::def_str!("Missing RPM parameter"))?;
             let rpm = rpm_str
                 .parse::<i32>()
-                .map_err(|_| "Invalid RPM parameter")?;
+                .map_err(|_| platform::def_str!("Invalid RPM parameter"))?;
             motor_ctrl.set_motor_speed_rpm(rpm).await.map_err(|_| {
-                "Failed to set motor speed by RPM (ensure motor is calibrated first)"
+                platform::def_str!(
+                    "Failed to set motor speed by RPM (ensure motor is calibrated first)"
+                )
             })?;
             let current = motor_ctrl
                 .read_motor_current_ma()
                 .await
-                .map_err(|_| "Failed to read motor current")?;
-            let _ = core::writeln!(writer, "\r\nMotor current: {} mA", current);
+                .map_err(|_| platform::def_str!("Failed to read motor current"))?;
+            platform::cli_writeln!(writer, "\r\nMotor current: {} mA", current);
             Ok(())
         }
         MotorSubcommand::Stop => motor_ctrl
             .stop_motor()
             .await
-            .map_err(|_| "Failed to stop motor"),
+            .map_err(|_| platform::def_str!("Failed to stop motor")),
         MotorSubcommand::Current => {
             let current = motor_ctrl
                 .read_motor_current_ma()
                 .await
-                .map_err(|_| "Failed to read motor current")?;
-            let _ = core::writeln!(writer, "\r\nMotor current: {} mA", current);
+                .map_err(|_| platform::def_str!("Failed to read motor current"))?;
+            platform::cli_writeln!(writer, "\r\nMotor current: {} mA", current);
             Ok(())
         }
         MotorSubcommand::Rpm => {
             let rpm = motor_ctrl
                 .read_motor_rpm()
                 .await
-                .map_err(|_| "Failed to read motor RPM")?;
-            let _ = core::writeln!(writer, "\r\nMotor speed: {} RPM", rpm);
+                .map_err(|_| platform::def_str!("Failed to read motor RPM"))?;
+            platform::cli_writeln!(writer, "\r\nMotor speed: {} RPM", rpm);
             Ok(())
         }
         MotorSubcommand::Calibrate => {
-            let state_str = arg1.ok_or("Missing calibration state")?;
+            let state_str = arg1.ok_or(platform::def_str!("Missing calibration state"))?;
             let state = match state_str {
                 "empty" => MotorCalState::Empty,
                 "low" => MotorCalState::Low,
                 "high" => MotorCalState::High,
                 "overload" => MotorCalState::Overload,
-                _ => return Err("Invalid calibration state. Expected: empty, low, high, overload"),
+                _ => {
+                    return Err(platform::def_str!(
+                        "Invalid calibration state. Expected: empty, low, high, overload"
+                    ))
+                }
             };
             let max_rpm = arg2.and_then(|s| s.parse::<u32>().ok());
             let rpm_limit = arg3.and_then(|s| s.parse::<u32>().ok());
 
-            let _ = core::writeln!(writer, "\r\nStarting motor for calibration...");
+            platform::cli_writeln!(writer, "\r\nStarting motor for calibration...");
             let _ = motor_ctrl.set_motor_speed(100).await;
 
-            let _ = core::writeln!(writer, "Waiting 1 second for motor to ramp up...");
+            platform::cli_writeln!(writer, "Waiting 1 second for motor to ramp up...");
             embassy_time::Timer::after_millis(1000).await;
 
             let mut sum = 0;
             for _ in 0..5 {
-                let current_val = motor_ctrl
-                    .read_motor_current_ma()
-                    .await
-                    .map_err(|_| "Failed to read current from motor controller")?;
+                let current_val = motor_ctrl.read_motor_current_ma().await.map_err(|_| {
+                    platform::def_str!("Failed to read current from motor controller")
+                })?;
                 sum += current_val;
                 embassy_time::Timer::after_millis(100).await;
             }
             let current = sum / 5;
 
             let name = match state {
-                MotorCalState::Empty => "Empty",
-                MotorCalState::Low => "Low",
-                MotorCalState::High => "High",
-                MotorCalState::Overload => "Overload",
+                MotorCalState::Empty => platform::def_str!("Empty"),
+                MotorCalState::Low => platform::def_str!("Low"),
+                MotorCalState::High => platform::def_str!("High"),
+                MotorCalState::Overload => platform::def_str!("Overload"),
             };
 
-            let _ = core::writeln!(
+            platform::cli_writeln!(
                 writer,
                 "Stopping motor and recording measured current for {} state: {} mA",
                 name,
@@ -1242,7 +1251,11 @@ pub async fn handle_motor_cli<
 
             let (map_fs, flash_ptr) = match resolver.resolve_partition(partition_name)? {
                 crate::ResolvedPartition::Map(fs, ptr) => (fs, ptr),
-                _ => return Err("Requested partition is not a map filesystem"),
+                _ => {
+                    return Err(platform::def_str!(
+                        "Requested partition is not a map filesystem"
+                    ))
+                }
             };
             let flash_ref = unsafe { &mut *flash_ptr };
             let mut async_flash = platform::BlockingAsyncFlash(flash_ref);
@@ -1265,7 +1278,7 @@ pub async fn handle_motor_cli<
             cal.current_ma[ref_point] = current;
             if let Some(max_rpm_val) = max_rpm {
                 cal.max_rpm = Some(max_rpm_val);
-                let _ = core::writeln!(
+                platform::cli_writeln!(
                     writer,
                     "Configuring physical maximum RPM to {} RPM.",
                     max_rpm_val
@@ -1273,7 +1286,7 @@ pub async fn handle_motor_cli<
             }
             if let Some(limit_val) = rpm_limit {
                 cal.rpm_limit = Some(limit_val);
-                let _ = core::writeln!(
+                platform::cli_writeln!(
                     writer,
                     "Configuring maximum RPM safety limit to {} RPM.",
                     limit_val
@@ -1291,18 +1304,20 @@ pub async fn handle_motor_cli<
             )
             .map(|_| {
                 let _ = motor_ctrl.update_calibration(&cal);
-                let _ = core::writeln!(writer, "Saved motor {} calibration to flash.", name);
+                platform::cli_writeln!(writer, "Saved motor {} calibration to flash.", name);
             })
-            .map_err(|_| "Error saving calibration to flash")
+            .map_err(|_| platform::def_str!("Error saving calibration to flash"))
         }
         MotorSubcommand::SafetyBypass => {
-            let bypass_str = arg1.ok_or("Missing safety bypass parameter (on/off)")?;
+            let bypass_str = arg1.ok_or(platform::def_str!(
+                "Missing safety bypass parameter (on/off)"
+            ))?;
             let bypass = platform::cli::parse_bool_arg(bypass_str)?;
             motor_ctrl
                 .set_safety_bypass(bypass)
                 .await
-                .map_err(|_| "Failed to set safety bypass")?;
-            let _ = core::writeln!(writer, "\r\nSafety bypass set to {}.", bypass);
+                .map_err(|_| platform::def_str!("Failed to set safety bypass"))?;
+            platform::cli_writeln!(writer, "\r\nSafety bypass set to {}.", bypass);
             Ok(())
         }
     }

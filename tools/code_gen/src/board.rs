@@ -56,6 +56,32 @@ pub struct BoardConfig {
     /// Optional motor configuration settings.
     #[serde(default)]
     pub motor: Option<BoardMotorConfig>,
+    /// Multiplexed wire protocol stream descriptors declared for this board.
+    #[serde(default)]
+    pub streams: Vec<BoardStreamConfig>,
+}
+
+/// Stream-specific metadata declared under `[[boards.<name>.streams]]` in `board.toml`.
+#[derive(Deserialize, Debug, Clone)]
+pub struct BoardStreamConfig {
+    /// Logical stream identifier (`0` = `defmt`, `1` = `cli`, etc.).
+    pub id: u8,
+    /// Canonical lowercase stream name (`"defmt"`, `"cli"`).
+    pub name: String,
+    /// Stream-specific wire protocol version (`1`).
+    pub protocol_version: u8,
+    /// Stream direction (`"up"`, `"down"`, or `"up_down"`).
+    pub direction: String,
+    /// Stream string encoding (`"defmt"` or `"utf8"`).
+    pub encoding: String,
+    /// Supported physical wire transports (`"swd"`, `"uart"`, `"ble"`).
+    pub transports: Vec<String>,
+    /// Optional target-to-host pipe buffer budget in bytes.
+    #[serde(default)]
+    pub up_size: Option<u32>,
+    /// Optional host-to-target pipe buffer budget in bytes.
+    #[serde(default)]
+    pub down_size: Option<u32>,
 }
 
 /// Target-specific motor timing, current, and commutation parameters.
@@ -178,6 +204,7 @@ pub struct GeneratedBoardTemplate {
     pub flash_base: u32,
     pub constants: Vec<BoardConstant>,
     pub bus_assigned_pins: Vec<u32>,
+    pub streams_expr: String,
 }
 
 impl GeneratedBoardTemplate {
@@ -744,9 +771,103 @@ pub fn generate_board_definitions(toml_content: &str, board_name: &str) -> Strin
         doc: "Canonical MotorConfig model instance configured from board.toml.".to_string(),
     });
 
+    // Stream descriptors & SWD pipe buffer sizing
+    let mut swd_up_sum: usize = 0;
+    let mut swd_down_sum: usize = 0;
+    let mut stream_items: Vec<String> = Vec::with_capacity(board_config.streams.len());
+
+    for stream in &board_config.streams {
+        let dir_variant = match stream.direction.as_str() {
+            "up" => "platform::types::WireStreamDirection::Up",
+            "down" => "platform::types::WireStreamDirection::Down",
+            "up_down" => "platform::types::WireStreamDirection::UpDown",
+            other => panic!(
+                "Invalid stream direction '{}' on stream '{}' in board '{}'; expected 'up', 'down', or 'up_down'",
+                other, stream.name, board_name
+            ),
+        };
+        let enc_variant = match stream.encoding.as_str() {
+            "defmt" => "platform::types::WireStreamEncoding::Defmt",
+            "utf8" => "platform::types::WireStreamEncoding::Utf8",
+            other => panic!(
+                "Invalid stream encoding '{}' on stream '{}' in board '{}'; expected 'defmt' or 'utf8'",
+                other, stream.name, board_name
+            ),
+        };
+        let mut transport_variants: Vec<&'static str> = Vec::with_capacity(stream.transports.len());
+        let mut supports_swd = false;
+        for t in &stream.transports {
+            match t.as_str() {
+                "swd" => {
+                    supports_swd = true;
+                    transport_variants.push("platform::types::WireTransportKind::Swd");
+                }
+                "uart" => transport_variants.push("platform::types::WireTransportKind::Uart"),
+                "ble" => transport_variants.push("platform::types::WireTransportKind::Ble"),
+                other => panic!(
+                    "Invalid stream transport '{}' on stream '{}' in board '{}'; expected 'swd', 'uart', or 'ble'",
+                    other, stream.name, board_name
+                ),
+            }
+        }
+        if supports_swd {
+            if let Some(up) = stream.up_size {
+                swd_up_sum += up as usize;
+            }
+            if let Some(down) = stream.down_size {
+                swd_down_sum += down as usize;
+            }
+        }
+
+        let up_opt = match stream.up_size {
+            Some(v) => format!("Some({})", v),
+            None => "None".to_string(),
+        };
+        let down_opt = match stream.down_size {
+            Some(v) => format!("Some({})", v),
+            None => "None".to_string(),
+        };
+
+        let upper_name = stream.name.to_uppercase();
+        constants.push(BoardConstant {
+            name: format!("STREAM_ID_{}", upper_name),
+            const_type: "u8".to_string(),
+            val_str: stream.id.to_string(),
+            doc: format!("Wire protocol stream ID for `{}`.", stream.name),
+        });
+
+        stream_items.push(format!(
+            "platform::types::StreamMetadata {{ id: {}, name: \"{}\", protocol_version: {}, direction: {}, encoding: {}, transports: &[{}], up_size: {}, down_size: {} }}",
+            stream.id,
+            stream.name,
+            stream.protocol_version,
+            dir_variant,
+            enc_variant,
+            transport_variants.join(", "),
+            up_opt,
+            down_opt,
+        ));
+    }
+
+    let resolved_swd_up = if swd_up_sum > 0 { swd_up_sum } else { 16_384 };
+    let resolved_swd_down = if swd_down_sum > 0 { swd_down_sum } else { 512 };
+    constants.push(BoardConstant {
+        name: "WIRE_SWD_UP_SIZE".to_string(),
+        const_type: "usize".to_string(),
+        val_str: resolved_swd_up.to_string(),
+        doc: "Total target-to-host SWD wire / RTT up-channel ring capacity in bytes.".to_string(),
+    });
+    constants.push(BoardConstant {
+        name: "WIRE_SWD_DOWN_SIZE".to_string(),
+        const_type: "usize".to_string(),
+        val_str: resolved_swd_down.to_string(),
+        doc: "Total host-to-target SWD wire / RTT down-channel ring capacity in bytes.".to_string(),
+    });
+
     constants.sort_by(|a, b| a.name.cmp(&b.name));
 
     let bus_assigned_pins = resolve_bus_assigned_pins(board_config);
+    let streams_expr = format!("&[{}]", stream_items.join(", "));
 
     let template = GeneratedBoardTemplate {
         name: board_name.to_string(),
@@ -755,6 +876,7 @@ pub fn generate_board_definitions(toml_content: &str, board_name: &str) -> Strin
         flash_base: board_config.flash_base,
         constants,
         bus_assigned_pins,
+        streams_expr,
     };
 
     template.render().expect("Failed to render board template")

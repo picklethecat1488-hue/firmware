@@ -26,9 +26,6 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 }
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]
-use core::fmt::Write as FmtWrite;
-
-#[cfg(all(target_arch = "arm", target_os = "none"))]
 controller::declare_active_shell_commands! {
     CatDetectorCli (CatDetectorCliProcessor)
 }
@@ -54,43 +51,49 @@ async fn led_task(led_ctrl: controller::led_controller::LedController<app::LedDe
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 #[embassy_executor::task]
 async fn shell_main_task(spawner: Spawner, p: embassy_rp::Peripherals) {
-    platform::rtt::set_rtt_boot_state(platform::rtt::TargetBootState::Booting);
+    use platform::cli::TargetExpect as _;
+    platform::wire::set_boot_state(platform::wire::TargetBootState::Booting);
     // Initialize board peripherals using the unified board configuration
     let mut board = app::Board::init(p).await;
 
-    let writer = platform::rtt::RttTxWriter;
+    // Route defmt logs and deferred CLI output onto the multiplexed wire protocol
+    platform::defmt_logger::DefmtLogger::set_writer(
+        &platform::defmt_logger::DEFAULT_WIRE_DEFMT_WRITER,
+    );
 
-    let mut cli: embedded_cli::cli::Cli<
-        platform::rtt::RttTxWriter,
+    let writer = platform::wire::WireCliWriter;
+
+    let Ok(mut cli): Result<
+        embedded_cli::cli::Cli<platform::wire::WireCliWriter, core::convert::Infallible, _, _>,
         core::convert::Infallible,
-        _,
-        _,
     > = CliBuilder::default()
         .writer(writer)
         .prompt("\r\nshell> ")
-        .build()
-        .map_err(|_| ())
-        .unwrap();
+        .build();
 
-    // Print welcome text using the CLI's internal writer
-    let banner = r#"
+    // Print welcome text (deferred to .defmt under `deferred-strings`)
+    let _ = cli.write(|writer| {
+        platform::cli_writeln!(
+            writer,
+            r#"
        |\      _,,,---,,_
  Zzz   /,`.-'`'    -.  ;-;;,_
       |,4-  ) )-,_. ,\ (  `'-'
      '---''(_/--'  `-'\_)  
-"#;
-    let _ = cli.write(|writer| {
-        let _ = core::writeln!(writer, "{}", banner);
-        let _ = core::writeln!(writer, "Type 'help' to print usage.");
+"#
+        );
+        platform::cli_writeln!(writer, "Type 'help' to print usage.");
         Ok(())
     });
 
     // Retrieve peripherals and store board in global OnceLock static
     let peripherals = board.take_peripherals();
-    if app::BOARD.set(board).is_err() {
-        panic!("Failed to set BOARD static");
-    }
-    let board_ref = app::BOARD.get().unwrap();
+    app::BOARD
+        .set(board)
+        .target_expect(platform::def_str!("Failed to set BOARD static"));
+    let board_ref = app::BOARD
+        .get()
+        .target_expect(platform::def_str!("BOARD static not initialized"));
 
     // Initialize board peripherals and subcontrollers
     let mut controllers = app::init_controllers(board_ref, peripherals).await;
@@ -117,16 +120,19 @@ async fn shell_main_task(spawner: Spawner, p: embassy_rp::Peripherals) {
 
     let mut local_proc = CatDetectorCliProcessor::new(&mut processor);
 
-    platform::rtt::set_rtt_boot_state(platform::rtt::TargetBootState::Ready);
-    platform::run_rtt_shell_loop!(&mut cli, &mut local_proc, CatDetectorCli, "\r\nshell> ");
+    platform::wire::set_boot_state(platform::wire::TargetBootState::Ready);
+    platform::run_wire_shell_loop!(&mut cli, &mut local_proc, CatDetectorCli, "\r\nshell> ");
 }
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 #[cortex_m_rt::entry]
 fn main() -> ! {
+    use platform::cli::TargetExpect as _;
     let p = embassy_rp::init(Default::default());
     let spawner_c0 = app::spawner_core0();
-    spawner_c0.spawn(shell_main_task(spawner_c0, p)).unwrap();
+    spawner_c0
+        .spawn(shell_main_task(spawner_c0, p))
+        .target_expect(platform::def_str!("Failed to spawn shell_main_task"));
     app::run_executor(platform::types::CpuId::Core0);
 }
 
