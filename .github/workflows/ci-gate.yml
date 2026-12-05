@@ -3,6 +3,7 @@ name: CI Gate Validation
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -11,6 +12,7 @@ concurrency:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       pull-requests: write
@@ -71,16 +73,21 @@ jobs:
 
   validate-python:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Miniconda
         uses: conda-incubator/setup-miniconda@v3
         with:
+          mamba-version: "*"
+          channels: conda-forge
           activate-environment: firmware-env
           environment-file: environment.yml
-          auto-activate-base: false
+          use-mamba: true
 
       - name: Run Ruff & JavaScript Lint Checks
         shell: bash -el {0}
@@ -93,12 +100,35 @@ jobs:
       - name: Run Pytest
         shell: bash -el {0}
         run: |
-          pytest tools/validation/tests tools/tests/test_device_harness.py tools/tests/test_ci_workflows.py --junitxml=python_test_report.xml
+          pytest tools/validation/tests tools/tests/test_device_harness.py tools/tests/test_ci_workflows.py tools/tests/test_doc_bot_compatibility.py tools/tests/test_bot_review.py --junitxml=python_test_report.xml
+
+      - name: Cache Offline Bot Review GGUF Model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/forge_bot_review/models
+          key: gguf-qwen2.5-coder-3b-724fb256bec1ff06
+
+      - name: Cache Offline Bot Review Hunk Evaluations
+        uses: actions/cache@v4
+        with:
+          path: target/bot_review_cache.sqlite
+          key: xerxes-hunk-cache-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            xerxes-hunk-cache-${{ runner.os }}-
+
+      - name: Run XERXES Offline Compliance Diff Review
+        shell: bash -el {0}
+        run: |
+          python tools/bot_review.py prefetch
+          python tools/bot_review.py --ci --json-report bot_review_report.json
 
       - name: Upload Python Test Report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: validation-python-test-reports
-          path: python_test_report.xml
+          if-no-files-found: ignore
+          path: |
+            python_test_report.xml
+            bot_review_report.json
 
