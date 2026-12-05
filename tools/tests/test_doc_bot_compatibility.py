@@ -2,6 +2,7 @@
 
 import difflib
 from pathlib import Path
+import shutil
 import sys
 from typing import Dict, List
 import yaml
@@ -11,15 +12,16 @@ DASHBOARD_DIR = WORKSPACE_ROOT / "tools" / "dashboard"
 if str(DASHBOARD_DIR) not in sys.path:
     sys.path.insert(0, str(DASHBOARD_DIR))
 
+from model.bot_review import DocRuleMode, resolve_bot_persona  # noqa: E402
 from model.code_review import ReviewSeverity  # noqa: E402
 from provider.code_review.bot_reviewer import (  # noqa: E402
     DiffExtractor,
-    DocRuleMode,
     DocumentationIndex,
-    resolve_bot_persona,
 )
 
-FIXTURES_PATH = WORKSPACE_ROOT / "tools" / "tests" / "resources" / "bot_rule_fixtures" / "rules.yaml"
+RESOURCES_DIR = WORKSPACE_ROOT / "tools" / "tests" / "resources"
+FIXTURES_PATH = RESOURCES_DIR / "bot_rule_fixtures" / "rules.yaml"
+DOC_DIRECTIVE_FIXTURES_DIR = RESOURCES_DIR / "bot_doc_directives"
 
 
 def _synthesize_unified_diff(file_path: str, base_text: str, new_text: str) -> str:
@@ -106,30 +108,7 @@ def test_every_enforceable_rule_has_routable_automated_fixture() -> None:
 
 def test_documentation_directives_and_validation_guardrails(tmp_path: Path) -> None:
     """Verify doc-level directives (ignore-doc, disable, draft, workflow-only, severity, globs) and error checks."""
-    docs_dir = tmp_path / "docs"
-    docs_dir.mkdir(parents=True)
-    (tmp_path / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
-
-    (tmp_path / "AGENTS.md").write_text(
-        "# Workspace Rules\n\n"
-        "## 1. Enforced Rule\n"
-        "<!-- bot-review: id=AGENTS.CUSTOM_RULE severity=PROPOSAL paths=src/**/*.rs exclude-paths=src/generated/** -->\n"
-        "* Functions must validate inputs.\n\n"
-        "## 2. Draft Rule Under Construction\n"
-        '<!-- bot-review: status=draft reason="WIP RFC" -->\n'
-        "* Future rule being drafted.\n\n"
-        "## 3. Disabled Rule\n"
-        '<!-- bot-review: disable reason="temporarily relaxed" -->\n'
-        "* Disabled rule.\n\n"
-        "## 4. Workflow Guide\n"
-        "<!-- bot-review: workflow-only -->\n"
-        "* Operational runbook.\n",
-        encoding="utf-8",
-    )
-    (docs_dir / "ignored_guide.md").write_text(
-        "<!-- bot-review: ignore-doc -->\n# Release Notes\nFree-form prose without H2 sections.\n",
-        encoding="utf-8",
-    )
+    shutil.copytree(DOC_DIRECTIVE_FIXTURES_DIR / "valid_repo", tmp_path, dirs_exist_ok=True)
 
     idx = DocumentationIndex(tmp_path)
     assert idx.issues == []
@@ -147,15 +126,7 @@ def test_documentation_directives_and_validation_guardrails(tmp_path: Path) -> N
     assert idx.route_rules_for_file("src/generated/out.rs") == []
     assert idx.route_rules_for_file("tools/js/app.js") == []
 
-    # bot-review: ignore-file[AGENTS.DOCUMENTATION_JS_STYLE] -- synthetic markdown directive test fixtures
-    (docs_dir / "broken.md").write_text(
-        "# Broken Doc\n\n"
-        "## 1. Duplicate ID\n"
-        "<!-- bot-review: id=AGENTS.CUSTOM_RULE unknown_flag -->\n"
-        "```rust\n"
-        "fn unclosed() {}\n",
-        encoding="utf-8",
-    )
+    shutil.copy2(DOC_DIRECTIVE_FIXTURES_DIR / "broken.md", tmp_path / "docs" / "broken.md")
     bad_idx = DocumentationIndex(tmp_path)
     messages = "\n".join(i.message for i in bad_idx.issues)
     assert "Unknown bot-review directive flag 'unknown_flag'" in messages

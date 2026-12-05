@@ -20,6 +20,7 @@ import uuid
 
 import jinja2
 
+from model.bot_review import LLMReviewBackend
 from model.code_review import (
     CommentModel,
     CommentStatus,
@@ -37,7 +38,6 @@ from provider.vcs.git_engine import (
 )
 from provider.code_review.bot_reviewer import (
     BotDiffReviewer,
-    LLMReviewBackend,
     PatchApplier,
     SuppressionInserter,
     build_default_llm_backend,
