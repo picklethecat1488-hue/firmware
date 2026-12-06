@@ -15,3 +15,4 @@ Live bench characterization with HallSensor (GP26) and INA219 reveals multi-regi
 
 - [ ] Verify cold start at low speed (speed 1) enters CCM breakaway and smooth space-vector microstepping | `python tools/host.py cli 'motor speed 1' && python tools/host.py cli 'motor rpm' && python tools/host.py cli 'motor stop'` <!-- id:6971ba17 -->
 - [ ] Verify smooth constant-angular-acceleration ramp across speed transitions (1 -> 50 -> 100 -> 1) | `python tools/host.py cli 'motor speed 1' && python tools/host.py cli 'motor speed 100' && python tools/host.py cli 'motor speed 1' && python tools/host.py cli 'motor stop'` <!-- id:f7ec21a8 -->
+- [ ] Verify phase-continuous 4-quadrant direction reversal (+50 -> -50) | `python tools/host.py cli 'motor speed 50' && python tools/host.py cli 'motor speed -- -50' && python tools/host.py cli 'motor stop'` <!-- id:1e449e0d -->
