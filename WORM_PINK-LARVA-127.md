@@ -1,0 +1,12 @@
+# 🔴 `[WORM-PINK-LARVA-127]` Motor ticks/starves at low speed (speed 1..2) and pole-slip stalls on speed transitions (speed >= 20, 0->100, 100->1, reversals)
+
+- **UUID**: `79f0eb96-292e-4794-8e9d-28daf4f00c05`
+- **ID**: `WORM-PINK-LARVA-127`
+- **Status**: `OPEN`
+- **Severity**: `HIGH`
+- **Category**: `CONTROLLER`
+- **Component**: `cat_detector`
+
+#### Description
+
+Live bench characterization with HallSensor (GP26) and INA219 reveals multi-regime commutation & current-loop defects preventing smooth arbitrary-speed transitions: (1) Starting at 'motor speed 1' initializes Tmc6300Pio duty_cycle=1% (~0-4 mA in fast-decay DCM), tripping false DryRun (<15 mA) after 240 ms because startup_blanking_ticks=50 at 333 us is only 16.65 ms, and taking ~10 s to reach 450 mA breakaway torque at 1 Hz (+5%/s); (2) 66.7 ms (15 Hz) commutation intervals at speed 1..2 fall inside stepper-detent cogging resonance, snapping 10 deg and pausing stationary each step; (3) Stepping commutation_interval_ticks by +/-1 (333 us) per commutation step causes angular acceleration d(RPM)/dt ~ omega^3 to explode cubically above ~300 RPM (up to 833,000 RPM/s at 3->2 ticks) and quantizes speeds 50..100 into 417-834 RPM cliffs, causing live Hall RPM to drop from 400 RPM to 0 RPM (stalled) on speed >= 20 or 0->100; (4) Direct sign flips (+50 -> -50) reverse stator phase rotation instantaneously without decelerating through zero.
