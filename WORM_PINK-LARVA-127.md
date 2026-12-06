@@ -15,6 +15,7 @@ Live bench characterization with HallSensor (GP26) and INA219 reveals multi-regi
 #### Attached Commits
 
 - `7dd97f30`
+- `5461e3f6`
 
 #### Review Tasks & Functional Checklist
 
