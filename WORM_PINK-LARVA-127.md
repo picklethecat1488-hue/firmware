@@ -1,11 +1,12 @@
-# 🔴 `[WORM-PINK-LARVA-127]` Motor ticks/starves at low speed (speed 1..2) and pole-slip stalls on speed transitions (speed >= 20, 0->100, 100->1, reversals)
+# 🟢 `[WORM-PINK-LARVA-127]` Motor ticks/starves at low speed (speed 1..2) and pole-slip stalls on speed transitions (speed >= 20, 0->100, 100->1, reversals)
 
 - **UUID**: `79f0eb96-292e-4794-8e9d-28daf4f00c05`
 - **ID**: `WORM-PINK-LARVA-127`
-- **Status**: `OPEN`
+- **Status**: `RESOLVED`
 - **Severity**: `HIGH`
 - **Category**: `CONTROLLER`
 - **Component**: `cat_detector`
+- **Resolved**: `2026-12-06 09:59:40 UTC`
 
 #### Description
 
@@ -16,3 +17,7 @@ Live bench characterization with HallSensor (GP26) and INA219 reveals multi-regi
 - [ ] Verify cold start at low speed (speed 1) enters CCM breakaway and smooth space-vector microstepping | `python tools/host.py cli 'motor speed 1' && python tools/host.py cli 'motor rpm' && python tools/host.py cli 'motor stop'` <!-- id:6971ba17 -->
 - [ ] Verify smooth constant-angular-acceleration ramp across speed transitions (1 -> 50 -> 100 -> 1) | `python tools/host.py cli 'motor speed 1' && python tools/host.py cli 'motor speed 100' && python tools/host.py cli 'motor speed 1' && python tools/host.py cli 'motor stop'` <!-- id:f7ec21a8 -->
 - [ ] Verify phase-continuous 4-quadrant direction reversal (+50 -> -50) | `python tools/host.py cli 'motor speed 50' && python tools/host.py cli 'motor speed -- -50' && python tools/host.py cli 'motor stop'` <!-- id:1e449e0d -->
+
+#### Resolution Notes
+
+Replaced coarse period-space stepping and 1% DCM starvation with physical MotorConfig microsecond constant-angular-acceleration profiling, 1.25 kHz inter-step space-vector phase blending (< 347 RPM), phase-continuous commutation mirroring (5 - step) across sign flips, multi-revolution Hall ring-buffer RPM timing, resonant breakaway chirp + coupled wet-impeller closed-loop current regulation, and Hall desync auto-recovery.
