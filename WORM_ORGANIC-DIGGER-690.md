@@ -1,7 +1,7 @@
-# 🟢 `[WORM-SHINING-HORNET-668]` Recently resolved worm awaiting review
+# 🟢 `[WORM-ORGANIC-DIGGER-690]` Recently resolved worm awaiting review
 
-- **UUID**: `0e5c2eb1-ff8d-48a7-8b17-b5f1a0e83de3`
-- **ID**: `WORM-SHINING-HORNET-668`
+- **UUID**: `e1321c0a-47b3-44d5-a689-c53c0433ab66`
+- **ID**: `WORM-ORGANIC-DIGGER-690`
 - **Status**: `CLOSED`
 - **Severity**: `HIGH`
 - **Category**: `UI`
