@@ -6,7 +6,7 @@
 - **Severity**: `HIGH`
 - **Category**: `INFRASTRUCTURE`
 - **Component**: `tools/host_debug`
-- **Resolved**: `2026-12-05 06:56:50 UTC`
+- **Resolved**: `2026-12-08 02:29:29 UTC`
 
 #### Description
 
