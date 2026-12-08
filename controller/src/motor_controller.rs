@@ -55,6 +55,14 @@ pub const CLOSED_LOOP_CURRENT_CEILING_MA: i32 = 800;
 /// Minimum safe PWM duty cycle percentage to maintain driver operation.
 pub const MIN_SAFE_DUTY_CYCLE: u8 = 10;
 
+/// Number of 1 ms samples captured during an on-demand `motor hall` bench read when the motor is idle (400 ms).
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+pub const HALL_IDLE_SAMPLE_COUNT: u32 = 400;
+
+/// Sampling interval in milliseconds between idle `motor hall` samples (1 kHz).
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+pub const HALL_IDLE_SAMPLE_INTERVAL_MS: u64 = 1;
+
 /// Computes the target commutation step interval in controller ticks for a given commanded speed percentage (1..=100).
 #[cfg_attr(
     all(target_arch = "arm", feature = "motor-core"),
@@ -187,6 +195,14 @@ impl crate::MotorReader for MotorChannelSender {
     async fn read_motor_rpm(&mut self) -> Result<u32, PeripheralError> {
         let signal = embassy_sync::signal::Signal::new();
         let cmd = MotorCommand::ReadRpm(SendSignalU32Ptr(&signal as *const _));
+        self.sender.send(cmd).await;
+        signal.wait().await
+    }
+
+    async fn read_hall_rpm(&mut self, sample_when_idle: bool) -> Result<u32, PeripheralError> {
+        let signal = embassy_sync::signal::Signal::new();
+        let cmd =
+            MotorCommand::ReadHallRpm(SendSignalU32Ptr(&signal as *const _), sample_when_idle);
         self.sender.send(cmd).await;
         signal.wait().await
     }
@@ -729,6 +745,27 @@ where
                     (*signal_ptr.0).signal(Ok(rpm));
                 }
             }
+            MotorCommand::ReadHallRpm(signal_ptr, sample_when_idle) => {
+                #[cfg(all(target_arch = "arm", target_os = "none"))]
+                if sample_when_idle && self.state == MotorState::Off {
+                    for _ in 0..HALL_IDLE_SAMPLE_COUNT {
+                        if let Ok(rpm) = self.speed_sensor.read_rpm() {
+                            self.last_measured_rpm = rpm;
+                        }
+                        embassy_time::Timer::after_millis(HALL_IDLE_SAMPLE_INTERVAL_MS).await;
+                    }
+                }
+                #[cfg(not(all(target_arch = "arm", target_os = "none")))]
+                let _ = sample_when_idle;
+
+                if let Ok(rpm) = self.speed_sensor.read_rpm() {
+                    self.last_measured_rpm = rpm;
+                }
+                let hall_rpm = self.last_measured_rpm;
+                unsafe {
+                    (*signal_ptr.0).signal(Ok(hall_rpm));
+                }
+            }
             MotorCommand::SetSafetyBypass(bypass) => {
                 self.safety_bypass = bypass;
             }
@@ -995,6 +1032,8 @@ pub enum MotorCommand {
     ReadCurrent(SendSignalPtr),
     /// Read the motor rotational speed in RPM
     ReadRpm(SendSignalU32Ptr),
+    /// Read the raw Hall sensor rotational speed in RPM (`sample_when_idle` captures a short bench window when stopped)
+    ReadHallRpm(SendSignalU32Ptr, bool),
     /// Enable or disable safety bypass
     SetSafetyBypass(bool),
 }
@@ -1043,6 +1082,13 @@ where
             self.last_measured_rpm = rpm;
         }
         Ok(self.current_rpm())
+    }
+
+    async fn read_hall_rpm(&mut self, _sample_when_idle: bool) -> Result<u32, PeripheralError> {
+        if let Ok(rpm) = self.speed_sensor.read_rpm() {
+            self.last_measured_rpm = rpm;
+        }
+        Ok(self.last_measured_rpm)
     }
 }
 
@@ -1120,12 +1166,14 @@ subcommand_enum! {
         Current,
         /// Read measured motor speed in RPM
         Rpm,
+        /// Read raw Hall sensor speed in RPM
+        Hall,
         /// Calibrate motor
         Calibrate,
         /// Control safety bypass
         SafetyBypass = "safety-bypass",
     }
-    "Invalid motor subcommand. Expected: speed, rpm-speed, stop, current, rpm, calibrate, safety-bypass"
+    "Invalid motor subcommand. Expected: speed, rpm-speed, stop, current, rpm, hall, calibrate, safety-bypass"
 }
 
 /// Processes motor-specific CLI subcommands.
@@ -1199,7 +1247,24 @@ pub async fn handle_motor_cli<
                 .read_motor_rpm()
                 .await
                 .map_err(|_| platform::def_str!("Failed to read motor RPM"))?;
-            platform::cli_writeln!(writer, "\r\nMotor speed: {} RPM", rpm);
+            let hall_rpm = motor_ctrl
+                .read_hall_rpm(false)
+                .await
+                .map_err(|_| platform::def_str!("Failed to read Hall sensor RPM"))?;
+            platform::cli_writeln!(
+                writer,
+                "\r\nMotor speed: {} RPM (hall: {} RPM)",
+                rpm,
+                hall_rpm
+            );
+            Ok(())
+        }
+        MotorSubcommand::Hall => {
+            let hall_rpm = motor_ctrl
+                .read_hall_rpm(true)
+                .await
+                .map_err(|_| platform::def_str!("Failed to read Hall sensor RPM"))?;
+            platform::cli_writeln!(writer, "\r\nHall sensor: {} RPM", hall_rpm);
             Ok(())
         }
         MotorSubcommand::Calibrate => {
