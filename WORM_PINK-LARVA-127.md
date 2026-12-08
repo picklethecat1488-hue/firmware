@@ -2,11 +2,12 @@
 
 - **UUID**: `79f0eb96-292e-4794-8e9d-28daf4f00c05`
 - **ID**: `WORM-PINK-LARVA-127`
-- **Status**: `RESOLVED`
+- **Status**: `CLOSED`
 - **Severity**: `HIGH`
 - **Category**: `CONTROLLER`
 - **Component**: `cat_detector`
 - **Resolved**: `2026-12-08 02:29:35 UTC`
+- **Accepted**: `2026-12-08 02:29:38 UTC`
 
 #### Description
 
