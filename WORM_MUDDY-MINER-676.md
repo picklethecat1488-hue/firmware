@@ -2,11 +2,12 @@
 
 - **UUID**: `11055957-3f69-4256-ab69-f6aa98966142`
 - **ID**: `WORM-MUDDY-MINER-676`
-- **Status**: `RESOLVED`
+- **Status**: `CLOSED`
 - **Severity**: `HIGH`
 - **Category**: `INFRASTRUCTURE`
 - **Component**: `tools/host_debug`
 - **Resolved**: `2026-12-08 02:29:29 UTC`
+- **Accepted**: `2026-12-08 02:29:32 UTC`
 
 #### Description
 
