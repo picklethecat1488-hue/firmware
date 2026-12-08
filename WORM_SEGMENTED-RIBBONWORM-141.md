@@ -1,7 +1,7 @@
-# 🟢 `[WORM-EARTHEN-EEL-47]` Legacy resolved worm
+# 🟢 `[WORM-SEGMENTED-RIBBONWORM-141]` Legacy resolved worm
 
-- **UUID**: `d23aa4a8-da79-4c98-8a35-5d0c1133cede`
-- **ID**: `WORM-EARTHEN-EEL-47`
+- **UUID**: `a9b1ece3-d403-4f7b-a7e9-bd3a5987bb30`
+- **ID**: `WORM-SEGMENTED-RIBBONWORM-141`
 - **Status**: `CLOSED`
 - **Severity**: `MEDIUM`
 - **Category**: `GENERAL`

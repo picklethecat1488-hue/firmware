@@ -1,7 +1,7 @@
-# 🟢 `[WORM-ORGANIC-DIGGER-690]` Recently resolved worm awaiting review
+# 🟢 `[WORM-GROUNDED-BOBBIT-709]` Recently resolved worm awaiting review
 
-- **UUID**: `e1321c0a-47b3-44d5-a689-c53c0433ab66`
-- **ID**: `WORM-ORGANIC-DIGGER-690`
+- **UUID**: `5cfbf86f-b142-401d-b126-720684b37c30`
+- **ID**: `WORM-GROUNDED-BOBBIT-709`
 - **Status**: `CLOSED`
 - **Severity**: `HIGH`
 - **Category**: `UI`
