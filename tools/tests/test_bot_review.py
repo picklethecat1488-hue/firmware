@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
@@ -13,6 +14,12 @@ DASHBOARD_DIR = WORKSPACE_ROOT / "tools" / "dashboard"
 if str(DASHBOARD_DIR) not in sys.path:
     sys.path.insert(0, str(DASHBOARD_DIR))
 
+from model.bot_review import (  # noqa: E402
+    DiffChunkModel,
+    DocRuleMode,
+    DocRuleSectionModel,
+    RawBotFindingModel,
+)
 from model.code_review import (  # noqa: E402
     CommentModel,
     CommentStatus,
@@ -25,19 +32,18 @@ from provider.code_review.bot_reviewer import (  # noqa: E402
     MAX_RULES_CHARS_PER_BATCH,
     BotDiffReviewer,
     BotReviewCache,
-    DiffChunkModel,
     DiffExtractor,
-    DocRuleMode,
-    DocRuleSectionModel,
     DocumentationIndex,
-    RawBotFindingModel,
     SuppressionInserter,
     SuppressionScanner,
+    _build_review_messages,
     _partition_rule_batches,
 )
 from provider.code_review.markdown_exporter import MarkdownReviewExporter  # noqa: E402
 from provider.code_review.server import ReviewServer  # noqa: E402
 from provider.code_review.sqlite_store import SQLiteReviewStore  # noqa: E402
+
+BOT_FIXTURES_DIR = WORKSPACE_ROOT / "tools" / "tests" / "resources" / "bot_temp_repo"
 
 
 class _DeterministicRuleBackend:
@@ -87,7 +93,8 @@ class _DeterministicRuleBackend:
 
 
 def _init_temp_firmware_git_repo(repo_dir: Path) -> None:
-    """Create an isolated temporary firmware git repository with Cargo.toml and docs."""
+    """Create an isolated temporary firmware git repository materialized from `resources/bot_temp_repo/repo`."""
+    shutil.copytree(BOT_FIXTURES_DIR / "repo", repo_dir, dirs_exist_ok=True)
     subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_dir), check=True, capture_output=True)
     subprocess.run(["git", "config", "user.name", "User"], cwd=str(repo_dir), check=True, capture_output=True)
     subprocess.run(
@@ -96,34 +103,61 @@ def _init_temp_firmware_git_repo(repo_dir: Path) -> None:
         check=True,
         capture_output=True,
     )
-    (repo_dir / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
-    (repo_dir / "AGENTS.md").write_text(
-        "# Rules\n\n## 1. Hygiene\n<!-- bot-review: id=AGENTS.HYGIENE -->\n* Keep code clean.\n",
-        encoding="utf-8",
-    )
-    docs_dir = repo_dir / "docs"
-    docs_dir.mkdir(parents=True)
-    (docs_dir / "mcu_decoupling.md").write_text(
-        "# MCU Decoupling\n\n"
-        "## 1. Timing\n"
-        "<!-- bot-review: id=MCU_DECOUPLING.TIMING_DELAY -->\n"
-        "* Do NOT use `cortex_m::asm::delay`; use `embassy_time::Timer`.\n",
-        encoding="utf-8",
-    )
-    src_dir = repo_dir / "peripheral" / "src"
-    src_dir.mkdir(parents=True)
-    (src_dir / "delay.rs").write_text(
-        "//! Delay helper.\n\npub async fn wait_ready() {\n    embassy_time::Timer::after_millis(1).await;\n}\n",
-        encoding="utf-8",
-    )
     subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "chore: initial commit"], cwd=str(repo_dir), check=True, capture_output=True)
 
 
+def test_jinja_prompt_templates_render_system_and_user_messages() -> None:
+    """Verify Jinja2 system and user prompt templates render structured catalog and diff context."""
+    chunk = DiffChunkModel(
+        file_path="peripheral/src/delay.rs",
+        diff_text="@@ -3,1 +3,1 @@\n+    cortex_m::asm::delay(1000);",
+        numbered_context="L3: pub async fn wait_ready() {\nL4:     cortex_m::asm::delay(1000);\nL5: }",
+        added_lines=[4],
+        start_line=4,
+        end_line=4,
+    )
+    rules = [
+        DocRuleSectionModel(
+            doc_path="docs/mcu_decoupling.md",
+            rule_id="MCU_DECOUPLING.TIMING_DELAY",
+            heading="Timing",
+            heading_line=3,
+            content="* Do NOT use `cortex_m::asm::delay`.",
+        ),
+        DocRuleSectionModel(
+            doc_path="AGENTS.md",
+            rule_id="AGENTS.HYGIENE",
+            heading="Hygiene",
+            heading_line=3,
+            content="* Keep code clean.",
+        ),
+    ]
+    messages = _build_review_messages(
+        bot_name="XERXES",
+        repo_name="firmware",
+        chunk=chunk,
+        rules=rules,
+    )
+    assert len(messages) == 2
+    assert messages[0]["role"] == "system"
+    assert (
+        "You are XERXES, the automated architectural and documentation compliance code reviewer"
+        in messages[0]["content"]
+    )
+    assert "for the `firmware` repository." in messages[0]["content"]
+    assert messages[1]["role"] == "user"
+    assert "=== RULE [MCU_DECOUPLING.TIMING_DELAY] (doc: @docs/mcu_decoupling.md) ===" in messages[1]["content"]
+    assert "=== RULE [AGENTS.HYGIENE] (doc: @AGENTS.md) ===" in messages[1]["content"]
+    assert "TARGET FILE: peripheral/src/delay.rs" in messages[1]["content"]
+    assert "ADDED / MODIFIED LINE NUMBERS IN NEW FILE: L4" in messages[1]["content"]
+
+
 def test_suppression_scanner_and_inserter_scopes(tmp_path: Path) -> None:
     """Verify inline, file-wide, and doc-rule suppression pragma insertion & scanning."""
+    samples_dir = BOT_FIXTURES_DIR / "samples"
     rs_file = tmp_path / "driver.rs"
-    rs_file.write_text("//! Driver.\n\npub fn step() {\n    let _x = 1;\n}\n", encoding="utf-8")
+    shutil.copy2(samples_dir / "driver.rs", rs_file)
     rs_comment = CommentModel(
         id="c1",
         file_path="driver.rs",
@@ -146,7 +180,7 @@ def test_suppression_scanner_and_inserter_scopes(tmp_path: Path) -> None:
     assert SuppressionScanner.is_suppressed(sup, "MCU_DECOUPLING.TIMING_DELAY", 5, 5)
 
     js_file = tmp_path / "panel.js"
-    js_file.write_text("export const K = 1;\n", encoding="utf-8")
+    shutil.copy2(samples_dir / "panel.js", js_file)
     js_comment = CommentModel(
         id="c2",
         file_path="panel.js",
@@ -168,11 +202,8 @@ def test_suppression_scanner_and_inserter_scopes(tmp_path: Path) -> None:
     js_sup = SuppressionScanner.parse_file_suppressions(js_file.read_text(encoding="utf-8").splitlines())
     assert SuppressionScanner.is_suppressed(js_sup, "JS_STYLE.ZERO_GLOBALS", 2, 2)
 
-    (tmp_path / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
-    (tmp_path / "AGENTS.md").write_text(
-        "# Rules\n\n## 1. Strict Rule\n<!-- bot-review: id=AGENTS.STRICT_RULE -->\n* Enforce strict rule.\n",
-        encoding="utf-8",
-    )
+    shutil.copy2(BOT_FIXTURES_DIR / "repo" / "Cargo.toml", tmp_path / "Cargo.toml")
+    shutil.copy2(samples_dir / "strict_agents.md", tmp_path / "AGENTS.md")
     doc_idx_before = DocumentationIndex(tmp_path)
     assert len(doc_idx_before.enforceable_rules) == 1
     doc_comment = CommentModel(
@@ -205,10 +236,7 @@ def test_bot_reviewer_caching_rejection_and_patch_amend(tmp_path: Path) -> None:
     """Verify XERXES persona, hunk caching, persistent REJECTED dismissal, and Accept & Amend."""
     _init_temp_firmware_git_repo(tmp_path)
     rs_path = tmp_path / "peripheral" / "src" / "delay.rs"
-    rs_path.write_text(
-        "//! Delay helper.\n\npub async fn wait_ready() {\n    cortex_m::asm::delay(1000);\n}\n",
-        encoding="utf-8",
-    )
+    shutil.copy2(BOT_FIXTURES_DIR / "samples" / "delay_bad.rs", rs_path)
     subprocess.run(["git", "add", "."], cwd=str(tmp_path), check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "feat: cycle delay"], cwd=str(tmp_path), check=True, capture_output=True)
     head_before = subprocess.run(
@@ -262,10 +290,7 @@ def test_bot_reviewer_caching_rejection_and_patch_amend(tmp_path: Path) -> None:
     assert apply_res["amended_commit"] != head_before
     assert "embassy_time::Timer::after_millis(5).await;" in rs_path.read_text(encoding="utf-8")
 
-    rs_path.write_text(
-        "//! Delay helper.\n\npub async fn wait_ready() {\n    cortex_m::asm::delay(1000);\n}\n",
-        encoding="utf-8",
-    )
+    shutil.copy2(BOT_FIXTURES_DIR / "samples" / "delay_bad.rs", rs_path)
     work_run = reviewer.review_revision(revision="working", persist=True)
     assert work_run.open_must_fix_count == 1
     srv.update_comment_status(work_run.findings[0].id, CommentStatus.REJECTED, notes="not applicable")
@@ -279,10 +304,7 @@ def test_review_server_bot_http_endpoints(tmp_path: Path) -> None:
     """Verify /api/review/bot_run, /api/review/merge_check, and /api/comment/suppress over HTTP."""
     _init_temp_firmware_git_repo(tmp_path)
     rs_path = tmp_path / "peripheral" / "src" / "delay.rs"
-    rs_path.write_text(
-        "//! Delay helper.\n\npub async fn wait_ready() {\n    cortex_m::asm::delay(1000);\n}\n",
-        encoding="utf-8",
-    )
+    shutil.copy2(BOT_FIXTURES_DIR / "samples" / "delay_bad.rs", rs_path)
 
     review_srv = ReviewServer(
         repo_root=tmp_path,
