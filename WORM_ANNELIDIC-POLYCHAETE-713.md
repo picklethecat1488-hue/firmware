@@ -15,3 +15,4 @@ In Nightly run 48260759416 (job 148153741700), the first 24/27 rules passed in 1
 
 - [ ] Verify XERXES documentation rule index compatibility across AGENTS.md and docs/*.md | `python tools/bot_review.py --check-docs` <!-- id:c73fd3e0 -->
 - [ ] Inspect clarified PERIPHERAL.RESOURCE_CONTENTION critical-section and bounded-queue invariant | `ag -A 5 'PERIPHERAL.RESOURCE_CONTENTION' docs/peripheral_sharing.md` <!-- id:fca7f1d9 -->
+- [ ] Inspect _salvage_truncated_findings_payload recovery logic in bot_reviewer.py | `ag -A 28 'def _salvage_truncated_findings_payload' tools/dashboard/provider/code_review/bot_reviewer.py` <!-- id:826e6ed9 -->
