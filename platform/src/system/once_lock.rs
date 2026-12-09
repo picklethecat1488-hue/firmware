@@ -157,9 +157,17 @@ impl<T> CliSignal<T> {
     }
 }
 
+#[cfg(not(all(target_arch = "arm", target_os = "none")))]
 impl<T> core::fmt::Debug for CliSignal<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "CliSignal({:p})", self.0)
+    }
+}
+
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+impl<T> defmt::Format for CliSignal<T> {
+    fn format(&self, fmt: defmt::Formatter) {
+        defmt::write!(fmt, "CliSignal({=usize:x})", self.0 as usize);
     }
 }
 

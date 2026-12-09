@@ -1,11 +1,31 @@
 //! ARM Cortex-M (`ARMv6-M`, `ARMv7-M`, `ARMv8-M`) register descriptors, hardware FPB + SRAM
 //! software `BKPT #0` management, and `probe-rs` SWD debug backend.
+//!
+//! # Architectural Specifications & Attribution
+//! All Cortex-M CoreSight debug register addresses, bitmasks (`DHCSR` `DBGKEY = 0xA05F`, `C_DEBUGEN`,
+//! `C_HALT`, `C_STEP`, `C_MASKINTS`, `DCRSR`, `DCRDR`, `DEMCR`, `FP_CTRL`/`BP_CTRL`, `FP_COMPn`/`BP_COMPn`),
+//! and GDB target description XML feature schemas in this module are implemented clean-room from
+//! the published architectural specifications (no code copied from GDB or other external debuggers):
+//! - **ARMv6-M Architecture Reference Manual** (*ARM DDI 0419E*, Chapter C1: *ARMv6-M Debug*)
+//! - **ARMv7-M Architecture Reference Manual** (*ARM DDI 0403E*, Chapter C1: *Debug Architecture*)
+//! - **ARMv8-M Architecture Reference Manual** (*ARM DDI 0553B*, Chapter D1: *The ARMv8-M Debug Architecture*)
+//! - **GDB Standard Target Features Specification** (*GNU Project*, `org.gnu.gdb.arm.m-profile`,
+//!   `org.gnu.gdb.arm.m-system`, and `org.gnu.gdb.arm.vfp` register numbering conventions)
+//!
+//! Instruction-set decoding lives in [`crate::isa::thumb`] (`ThumbIsaBackend`), and SoC-specific
+//! debug quirks (e.g. Raspberry Pi RP2040 Boot ROM Core 1 handshakes and `TIMER.DBGPAUSE`) live in
+//! [`crate::targets`] (`ArmTargetHooks`).
 
 use crate::arch::{
     MemoryRegionDescriptor, MemoryRegionKind, ProcessorArch, RegisterDescriptor,
     RegisterFeatureGroup, TargetRegisterLayout,
 };
+use crate::isa::{
+    supports_arm_hw_breakpoint_at, InstructionSetBackend, ThumbIsaBackend,
+    MAX_STATIC_RANGE_ANALYSIS_BYTES, THUMB_BKPT_0_LE,
+};
 use crate::server::DebugBackend;
+use crate::targets::SramCachePolicy;
 use std::collections::BTreeMap;
 
 /// Start address of Cortex-M Code / XIP Flash region (`0x0000_0000`).
@@ -29,38 +49,7 @@ pub const CORTEX_M_PERIPH_START: u64 = 0x4000_0000;
 /// Byte length of Cortex-M Peripheral / System Control Space region (`0xC000_0000`).
 pub const CORTEX_M_PERIPH_LENGTH: u64 = 0xC000_0000;
 
-/// Little-endian encoding of 16-bit Thumb `BKPT #0` (`0xBE00`).
-pub const THUMB_BKPT_0_LE: [u8; 2] = [0x00, 0xBE];
-
-/// Little-endian encoding of 16-bit Thumb `WFE` (`0xBF20`).
-pub const THUMB_WFE_16_LE: [u8; 2] = [0x20, 0xBF];
-
-/// Little-endian encoding of 16-bit Thumb `WFI` (`0xBF30`).
-pub const THUMB_WFI_16_LE: [u8; 2] = [0x30, 0xBF];
-
-/// Little-endian encoding of 32-bit Thumb-2 `WFE.W` (`0xF3AF_8002`).
-pub const THUMB2_WFE_32_LE: [u8; 4] = [0xAF, 0xF3, 0x02, 0x80];
-
-/// Little-endian encoding of 32-bit Thumb-2 `WFI.W` (`0xF3AF_8003`).
-pub const THUMB2_WFI_32_LE: [u8; 4] = [0xAF, 0xF3, 0x03, 0x80];
-
-/// Return the architectural byte width (`2` or `4`) if `insn_bytes` starts with an ARM Thumb / Thumb-2
-/// `WFE` or `WFI` low-power sleep-hint instruction (`WORM-LITHE-ENCHYTRAEID-678`).
-pub fn decode_arm_thumb_sleep_hint_len(insn_bytes: &[u8]) -> Option<u32> {
-    if insn_bytes.len() >= 2
-        && (insn_bytes[0..2] == THUMB_WFE_16_LE || insn_bytes[0..2] == THUMB_WFI_16_LE)
-    {
-        return Some(2);
-    }
-    if insn_bytes.len() >= 4
-        && (insn_bytes[0..4] == THUMB2_WFE_32_LE || insn_bytes[0..4] == THUMB2_WFI_32_LE)
-    {
-        return Some(4);
-    }
-    None
-}
-
-/// Cortex-M Debug Halting Control and Status Register (`DHCSR`) address.
+/// Cortex-M Debug Halting Control and Status Register (`DHCSR`) address (ARM DDI 0403E C1.6.2).
 pub const CORTEX_M_DHCSR_ADDR: u64 = 0xE000_EDF0;
 
 /// `DHCSR` write value (`DBGKEY = 0xA05F << 16 | C_DEBUGEN = 1`) enabling halting debug.
@@ -68,6 +57,13 @@ pub const CORTEX_M_DHCSR_DBGKEY_ENABLE: u32 = 0xA05F_0001;
 
 /// `DHCSR` write value (`DBGKEY | C_DEBUGEN | C_HALT`) keeping core halted with interrupts unmasked.
 pub const CORTEX_M_DHCSR_DBGKEY_HALT: u32 = 0xA05F_0003;
+
+/// `DHCSR` write value (`DBGKEY | C_DEBUGEN | C_MASKINTS`) running with interrupts masked to a temporary FPB stop.
+///
+/// Per ARM DDI 0419E C1.6.2 / ARM DDI 0403E C1.6.2, `C_MASKINTS` (`bit 3`) masks PendSV, SysTick,
+/// and external configurable interrupts (`NMI` and `HardFault` remain active); callers must modify
+/// `C_MASKINTS` while `C_HALT == 1` (`CORTEX_M_DHCSR_DBGKEY_HALT_MASKINTS`) before clearing `C_HALT`.
+pub const CORTEX_M_DHCSR_DBGKEY_ENABLE_MASKINTS: u32 = 0xA05F_0009;
 
 /// `DHCSR` write value (`DBGKEY | C_DEBUGEN | C_HALT | C_MASKINTS`) masking PendSV/SysTick/IRQs during single-step.
 pub const CORTEX_M_DHCSR_DBGKEY_HALT_MASKINTS: u32 = 0xA05F_000B;
@@ -78,30 +74,17 @@ pub const CORTEX_M_DHCSR_DBGKEY_STEP_MASKINTS: u32 = 0xA05F_000D;
 /// `DHCSR.S_HALT` status bit (`1 << 17`) asserted when the core is in Debug Halt state.
 pub const CORTEX_M_DHCSR_S_HALT_MASK: u32 = 0x0002_0000;
 
-/// Cortex-M Debug Core Register Selector Register (`DCRSR`) address.
+/// Cortex-M Debug Core Register Selector Register (`DCRSR`) address (ARM DDI 0403E C1.6.3).
 pub const CORTEX_M_DCRSR_ADDR: u64 = 0xE000_EDF4;
 
-/// Cortex-M Debug Core Register Data Register (`DCRDR`) address.
+/// Cortex-M Debug Core Register Data Register (`DCRDR`) address (ARM DDI 0403E C1.6.4).
 pub const CORTEX_M_DCRDR_ADDR: u64 = 0xE000_EDF8;
 
-/// Cortex-M Debug Exception and Monitor Control Register (`DEMCR`) address.
+/// Cortex-M Debug Exception and Monitor Control Register (`DEMCR`) address (ARM DDI 0403E C1.6.5).
 pub const CORTEX_M_DEMCR_ADDR: u64 = 0xE000_EDFC;
 
 /// `DEMCR.VC_CORERESET` bitmask (`1 << 0`) catching reset vector fetches.
 pub const CORTEX_M_DEMCR_VC_CORERESET_MASK: u32 = 0x0000_0001;
-
-/// RP2040 1 MHz hardware `TIMER.DBGPAUSE` register address (`0x4005_4000 + 0x2C`).
-pub const RP2040_TIMER_DBGPAUSE_ADDR: u64 = 0x4005_402C;
-
-/// `TIMER.DBGPAUSE` value (`DBG0 = 1 << 1, DBG1 = 0`) pausing `embassy_time` when Core 0 halts without deadlocking Core 0 `.await` timers when Core 1 is halted.
-pub const RP2040_TIMER_DBGPAUSE_CORE0_ONLY: u32 = 0x0000_0002;
-
-/// Bounded duration (`8 ms`) to advance the hardware timer when single-stepping across a `WFE`/`WFI`
-/// sleep hint on RP2040 so pending `embassy_time` alarms mature and wake tasks on the next poll.
-pub const WFE_STEP_TIMER_ADVANCE_MS: u64 = 8;
-
-/// Base XIP flash address on RP2040 (`0x1000_0000`) distinguishing Mask Boot ROM (`< 0x1000_0000`) from application code.
-pub const RP2040_FLASH_BASE_ADDR: u32 = 0x1000_0000;
 
 /// Cortex-M Flash Patch / Breakpoint Control Register (`FP_CTRL` / `BP_CTRL`) address.
 pub const CORTEX_M_BP_CTRL_ADDR: u64 = 0xE000_2000;
@@ -145,9 +128,6 @@ pub fn are_hw_breakpoint_registers_armed(
     }
     true
 }
-
-/// Exclusive upper address bound for ARMv6-M BPU v1 hardware comparators (`0x2000_0000`).
-pub const ARMV6M_HW_BP_LIMIT: u64 = 0x2000_0000;
 
 /// ARM DCRSR register number for Frame Pointer (`r7`).
 pub const DCRSR_R7: u16 = 7;
@@ -339,184 +319,110 @@ pub fn build_arm_cortex_m_register_layout(
     TargetRegisterLayout::new(arch, features, build_arm_cortex_m_memory_regions())
 }
 
-/// Compute `(dirty_gpr_mask, dirty_xpsr)` for a 16-bit Thumb instruction (`hw < 0xE800`) stepped
-/// with `DHCSR.C_MASKINTS = 1` from `pc` to `next_pc`.
-///
-/// Bit `r` (`0..=14`) in `dirty_gpr_mask` is `1` when core register `r` (`r0..r12, sp, lr`) may
-/// have been modified by `hw`. Returns `None` for 32-bit Thumb-2 prefixes (`>= 0xE800`), system/trap
-/// instructions, `EXC_RETURN`, or unexpected control-flow jumps so the caller refreshes all registers.
-pub fn thumb16_dirty_core_regs(
-    hw: u16,
-    pc: u32,
-    next_pc: u32,
-    prev_xpsr: Option<u32>,
-) -> Option<(u32, bool)> {
-    const THUMB32_PREFIX_MIN: u16 = 0xE800;
-    const XPSR_IPSR_MASK: u32 = 0x0000_01FF;
-    const XPSR_IT_MASK: u32 = 0x0600_FC00;
-    const NON_CODE_PC_MIN: u32 = 0xF000_0000;
+/// Default byte width of each aligned cache line in [`HaltedSramCache`] (`256` bytes).
+pub const HALTED_SRAM_CACHE_LINE_BYTES: usize = 256;
 
-    if hw >= THUMB32_PREFIX_MIN || next_pc >= NON_CODE_PC_MIN {
-        return None;
-    }
-    let in_it_block = prev_xpsr.map(|x| (x & XPSR_IT_MASK) != 0).unwrap_or(true);
-    let in_handler = prev_xpsr.map(|x| (x & XPSR_IPSR_MASK) != 0).unwrap_or(true);
-    let seq_next = next_pc == pc.wrapping_add(2);
+/// Default maximum lifetime (`150 ms`) of a halted SRAM cache line so an IDE `*stopped` refresh burst
+/// (`-stack-list-frames` + `-stack-list-variables`) coalesces into 1–2 bulk 32-bit SWD reads while
+/// subsequent interactive console watches still observe live dual-core SRAM updates.
+pub const HALTED_SRAM_CACHE_TTL_MS: u64 = 150;
 
-    match hw >> 12 {
-        0x0 | 0x1 => {
-            if !seq_next {
-                return None;
-            }
-            Some((1u32 << (hw & 0x7), true))
-        }
-        0x2 | 0x3 => {
-            if !seq_next {
-                return None;
-            }
-            let is_cmp_imm = (hw & 0xF800) == 0x2800;
-            let mask = if is_cmp_imm {
-                0
-            } else {
-                1u32 << ((hw >> 8) & 0x7)
-            };
-            Some((mask, true))
-        }
-        0x4 => {
-            if (hw & 0x0800) != 0 {
-                // `LDR Rt, [PC, #imm8]`
-                return seq_next.then_some((1u32 << ((hw >> 8) & 0x7), in_it_block));
-            }
-            if (hw & 0x0C00) == 0 {
-                // 16-bit ALU data-processing (`Rdn = hw & 0x7`)
-                return seq_next.then_some((1u32 << (hw & 0x7), true));
-            }
-            match (hw >> 8) & 0x3 {
-                0x0 => {
-                    // `ADD Rdn, Rm` (high registers)
-                    let rdn = ((hw & 0x0080) >> 4) | (hw & 0x7);
-                    if rdn == DCRSR_PC {
-                        None
-                    } else {
-                        seq_next.then_some((1u32 << rdn, in_it_block))
-                    }
-                }
-                0x1 => {
-                    // `CMP Rn, Rm` (high registers)
-                    seq_next.then_some((0, true))
-                }
-                0x2 => {
-                    // `MOV Rd, Rm` (high registers)
-                    let rd = ((hw & 0x0080) >> 4) | (hw & 0x7);
-                    if rd == DCRSR_PC {
-                        (!in_handler).then_some((0, in_it_block))
-                    } else {
-                        seq_next.then_some((1u32 << rd, in_it_block))
-                    }
-                }
-                _ => {
-                    // `BX Rm` / `BLX Rm`
-                    if in_handler {
-                        None
-                    } else {
-                        let mask = if (hw & 0x0080) != 0 {
-                            1u32 << DCRSR_LR
-                        } else {
-                            0
-                        };
-                        Some((mask, in_it_block))
-                    }
-                }
-            }
-        }
-        0x5 => {
-            if !seq_next {
-                return None;
-            }
-            let is_store = (hw & 0x0E00) <= 0x0400;
-            let mask = if is_store { 0 } else { 1u32 << (hw & 0x7) };
-            Some((mask, in_it_block))
-        }
-        0x6..=0x8 => {
-            if !seq_next {
-                return None;
-            }
-            let is_store = (hw & 0x0800) == 0;
-            let mask = if is_store { 0 } else { 1u32 << (hw & 0x7) };
-            Some((mask, in_it_block))
-        }
-        0x9 => {
-            if !seq_next {
-                return None;
-            }
-            let is_store = (hw & 0x0800) == 0;
-            let mask = if is_store {
-                0
-            } else {
-                1u32 << ((hw >> 8) & 0x7)
-            };
-            Some((mask, in_it_block))
-        }
-        0xA => seq_next.then_some((1u32 << ((hw >> 8) & 0x7), in_it_block)),
-        0xB => {
-            if (hw & 0xFF00) == 0xB000 || (hw & 0xFE00) == 0xB400 {
-                // `ADD/SUB SP, #imm` or `PUSH {reglist, lr?}`
-                seq_next.then_some((1u32 << DCRSR_SP, in_it_block))
-            } else if (hw & 0xFE00) == 0xBC00 {
-                // `POP {reglist, pc?}`
-                let writes_pc = (hw & 0x0100) != 0;
-                if writes_pc && in_handler {
-                    None
-                } else if !writes_pc && !seq_next {
-                    None
-                } else {
-                    Some((((hw as u32) & 0x00FF) | (1u32 << DCRSR_SP), in_it_block))
-                }
-            } else if (hw & 0xF500) == 0xB100 {
-                // `CBZ` / `CBNZ`
-                Some((0, in_it_block))
-            } else if (hw & 0xFF00) == 0xB200 || (hw & 0xFF00) == 0xBA00 {
-                // `SXTH`/`SXTB`/`UXTH`/`UXTB` or `REV`/`REV16`/`REVSH`
-                seq_next.then_some((1u32 << (hw & 0x7), in_it_block))
-            } else {
-                None
-            }
-        }
-        0xC => {
-            if !seq_next {
-                return None;
-            }
-            let rn_bit = 1u32 << ((hw >> 8) & 0x7);
-            if (hw & 0x0800) == 0 {
-                // `STMIA Rn!, {reglist}`
-                Some((rn_bit, in_it_block))
-            } else {
-                // `LDMIA Rn!, {reglist}`
-                Some((((hw as u32) & 0x00FF) | rn_bit, in_it_block))
-            }
-        }
-        0xD => {
-            if (hw & 0x0E00) == 0x0E00 {
-                // `UDF` (`0xDExx`) or `SVC` (`0xDFxx`)
-                None
-            } else {
-                // `B<cond> label`
-                Some((0, in_it_block))
-            }
-        }
-        0xE => {
-            // Unconditional 16-bit `B label` (`0xE000..0xE7FF`)
-            Some((0, in_it_block))
-        }
-        _ => None,
+/// Short-lived aligned Cortex-M SRAM line cache accelerating GDB stack-frame unwinding
+/// (`-stack-list-frames`) and local variable inspection (`-stack-list-variables`) while halted,
+/// parameterized by target-specific [`SramCachePolicy`].
+#[derive(Clone, Debug)]
+pub struct HaltedSramCache {
+    policy: SramCachePolicy,
+    lines: BTreeMap<u64, (std::time::Instant, Vec<u8>)>,
+}
+
+impl Default for HaltedSramCache {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-/// Return `true` if the ARM hardware FPB/BPU for `arch` can match instruction fetches at `addr`.
-pub const fn supports_arm_hw_breakpoint_at(arch: ProcessorArch, addr: u64) -> bool {
-    match arch {
-        ProcessorArch::Armv6m => addr < ARMV6M_HW_BP_LIMIT,
-        ProcessorArch::Armv7m | ProcessorArch::Armv8m => addr <= u32::MAX as u64,
+impl HaltedSramCache {
+    /// Construct an empty [`HaltedSramCache`] using default Cortex-M SRAM bounds and 256-byte lines.
+    pub fn new() -> Self {
+        Self::with_policy(SramCachePolicy {
+            sram_start: CORTEX_M_SRAM_START,
+            sram_end: CORTEX_M_SRAM_END,
+            line_bytes: HALTED_SRAM_CACHE_LINE_BYTES,
+            ttl_ms: HALTED_SRAM_CACHE_TTL_MS,
+        })
+    }
+
+    /// Construct an empty [`HaltedSramCache`] configured with target-specific `policy`.
+    pub fn with_policy(policy: SramCachePolicy) -> Self {
+        Self {
+            policy,
+            lines: BTreeMap::new(),
+        }
+    }
+
+    /// Return the active [`SramCachePolicy`] governing this cache.
+    pub const fn policy(&self) -> SramCachePolicy {
+        self.policy
+    }
+
+    /// Invalidate all cached SRAM lines (called on step, resume, reset, or memory write).
+    pub fn clear(&mut self) {
+        self.lines.clear();
+    }
+
+    /// Read `[addr, addr + buf.len())`, populating aligned cache lines inside `policy.sram_start .. policy.sram_end`
+    /// via `fetch_fn` and bypassing the cache for MMIO or large transfers.
+    pub fn read_through<F>(
+        &mut self,
+        addr: u64,
+        buf: &mut [u8],
+        mut fetch_fn: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(u64, &mut [u8]) -> Result<(), String>,
+    {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let line_bytes = self.policy.line_bytes.max(4);
+        let Some(end_addr) = addr.checked_add(buf.len() as u64) else {
+            return fetch_fn(addr, buf);
+        };
+        if !line_bytes.is_power_of_two()
+            || addr < self.policy.sram_start
+            || end_addr > self.policy.sram_end
+            || buf.len() > line_bytes * 4
+        {
+            return fetch_fn(addr, buf);
+        }
+
+        let now = std::time::Instant::now();
+        let ttl = std::time::Duration::from_millis(self.policy.ttl_ms);
+        let line_mask = !((line_bytes as u64) - 1);
+        let mut copied = 0usize;
+
+        while copied < buf.len() {
+            let cur_addr = addr + copied as u64;
+            let line_base = cur_addr & line_mask;
+            let line_off = (cur_addr - line_base) as usize;
+            let take = (line_bytes - line_off).min(buf.len() - copied);
+
+            let fresh = self
+                .lines
+                .get(&line_base)
+                .map(|(ts, _)| now.duration_since(*ts) <= ttl)
+                .unwrap_or(false);
+            if !fresh {
+                let mut line_buf = vec![0u8; line_bytes];
+                fetch_fn(line_base, &mut line_buf)?;
+                self.lines.insert(line_base, (now, line_buf));
+            }
+            let (_, cached_line) = self.lines.get(&line_base).unwrap();
+            buf[copied..copied + take].copy_from_slice(&cached_line[line_off..line_off + take]);
+            copied += take;
+        }
+        Ok(())
     }
 }
 
@@ -524,6 +430,11 @@ pub const fn supports_arm_hw_breakpoint_at(arch: ProcessorArch, addr: u64) -> bo
 pub trait ArmHardwareOps {
     /// Processor architecture variant (`Armv6m`, `Armv7m`, `Armv8m`) for `core_idx`.
     fn core_arch(&self, core_idx: usize) -> ProcessorArch;
+
+    /// Attempt to satisfy a read of `[addr, addr + buf.len())` from host-cached immutable ROM/ELF bytes.
+    fn try_read_rom_bytes(&self, _addr: u64, _buf: &mut [u8]) -> bool {
+        false
+    }
 
     /// Read `buf.len()` raw target bytes at `addr`.
     fn raw_read_memory(&mut self, core_idx: usize, addr: u64, buf: &mut [u8])
@@ -543,6 +454,18 @@ pub trait ArmHardwareOps {
 
     /// Single-step one hardware instruction on `core_idx` and return the resulting `PC`.
     fn raw_step_core(&mut self, core_idx: usize) -> Result<u32, String>;
+
+    /// Arm temporary FPB `slot_idx` at `target_pc`, run `core_idx` with `DHCSR.C_MASKINTS = 1` until
+    /// Debug Halt, clear `slot_idx`, unmask `C_MASKINTS` while halted, and return `Some(halted_pc)`
+    /// (or `Ok(None)` if fast-forward hardware run is unsupported by this adapter).
+    fn run_masked_to_hw_breakpoint(
+        &mut self,
+        _core_idx: usize,
+        _slot_idx: usize,
+        _target_pc: u32,
+    ) -> Result<Option<u32>, String> {
+        Ok(None)
+    }
 
     /// Set or clear `DHCSR.C_MASKINTS` on halted `core_idx` so pending interrupts do not preempt single-stepping.
     fn set_interrupt_mask(&mut self, core_idx: usize, masked: bool) -> Result<(), String>;
@@ -577,6 +500,48 @@ pub trait ArmHardwareOps {
     fn release_secondary_bootrom_if_halted(&mut self) {}
 }
 
+/// Default architectural FPB instruction comparator count on ARMv6-M (`DDI 0419E` §C1.7.1 `FP_CTRL`).
+pub const DEFAULT_ARMV6M_FPB_UNITS: usize = 4;
+
+/// Default architectural FPB instruction comparator count on ARMv7-M / ARMv8-M (`DDI 0403E` / `DDI 0553B`).
+pub const DEFAULT_ARMV7M_ARMV8M_FPB_UNITS: usize = 8;
+
+/// Return the architectural fallback FPB comparator count when `FP_CTRL.NUM_CODE` is unpowered or `0`.
+pub const fn default_arm_hw_breakpoint_units(arch: ProcessorArch) -> usize {
+    match arch {
+        ProcessorArch::Armv6m => DEFAULT_ARMV6M_FPB_UNITS,
+        ProcessorArch::Armv7m | ProcessorArch::Armv8m => DEFAULT_ARMV7M_ARMV8M_FPB_UNITS,
+    }
+}
+
+/// Normalize a probed `FP_CTRL.NUM_CODE` count (`available_breakpoint_units()`), substituting
+/// [`default_arm_hw_breakpoint_units`] whenever `FP_CTRL` faults (`Err`) or reads as `0`
+/// (which occurs on ARMv6-M / RP2040 after `PSM` reset while `DHCSR.C_DEBUGEN == 0`).
+pub fn resolve_arm_hw_breakpoint_units<E>(arch: ProcessorArch, probed: Result<u32, E>) -> usize {
+    match probed {
+        Ok(units) if units > 0 => units as usize,
+        _ => default_arm_hw_breakpoint_units(arch),
+    }
+}
+
+/// Assert `DHCSR.C_DEBUGEN = 1` on `core_idx` (preserving `S_HALT`) so `FP_CTRL` is powered before reading `NUM_CODE`.
+pub fn ensure_core_debug_enabled_for_fpb<M: crate::targets::TargetCoreMmio + ?Sized>(
+    mmio: &mut M,
+    core_idx: usize,
+) {
+    if let Ok(dhcsr) = mmio.read_word_32(core_idx, CORTEX_M_DHCSR_ADDR) {
+        if (dhcsr & 1) == 0 {
+            let dhcsr_enable = if (dhcsr & CORTEX_M_DHCSR_S_HALT_MASK) != 0 {
+                CORTEX_M_DHCSR_DBGKEY_HALT
+            } else {
+                CORTEX_M_DHCSR_DBGKEY_ENABLE
+            };
+            let _ = mmio.write_word_32(core_idx, CORTEX_M_DHCSR_ADDR, dhcsr_enable);
+            let _ = mmio.flush_core(core_idx);
+        }
+    }
+}
+
 /// Per-core ARM Cortex-M hardware FPB comparator and SRAM `BKPT #0` software breakpoint table.
 #[derive(Clone, Debug)]
 pub struct ArmCoreBreakpoints {
@@ -587,10 +552,16 @@ pub struct ArmCoreBreakpoints {
 }
 
 impl ArmCoreBreakpoints {
-    /// Construct a new ARM per-core breakpoint table with `hw_unit_count` hardware comparator slots.
+    /// Construct a new ARM per-core breakpoint table with `hw_unit_count` hardware comparator slots
+    /// (substituting [`DEFAULT_ARMV6M_FPB_UNITS`] if `hw_unit_count == 0`).
     pub fn new(hw_unit_count: usize) -> Self {
+        let effective_units = if hw_unit_count == 0 {
+            DEFAULT_ARMV6M_FPB_UNITS
+        } else {
+            hw_unit_count
+        };
         Self {
-            hw_slots: vec![None; hw_unit_count],
+            hw_slots: vec![None; effective_units],
             sw_ram_patches: BTreeMap::new(),
         }
     }
@@ -816,7 +787,8 @@ impl ArmBreakpointManager {
             let mut insn_buf = [0u8; 4];
             let _ = hw.raw_read_memory(core_idx, pc, &mut insn_buf);
             insn_buf[0..2].copy_from_slice(&orig);
-            if let Some(sleep_len) = decode_arm_thumb_sleep_hint_len(&insn_buf) {
+            let isa = ThumbIsaBackend::new(hw.core_arch(core_idx));
+            if let Some(sleep_len) = isa.decode_sleep_hint_len(&insn_buf) {
                 let next_pc = (pc as u32).wrapping_add(sleep_len) & !1;
                 hw.raw_write_pc(core_idx, next_pc)?;
                 return Ok(Some(next_pc));
@@ -851,7 +823,8 @@ impl ArmBreakpointManager {
             if let Some(orig) = orig_sw_patch {
                 insn_buf[0..2].copy_from_slice(&orig);
             }
-            if let Some(sleep_len) = decode_arm_thumb_sleep_hint_len(&insn_buf) {
+            let isa = ThumbIsaBackend::new(hw.core_arch(core_idx));
+            if let Some(sleep_len) = isa.decode_sleep_hint_len(&insn_buf) {
                 let next_pc = (pc as u32).wrapping_add(sleep_len) & !1;
                 hw.raw_write_pc(core_idx, next_pc)?;
                 return Ok(next_pc);
@@ -895,6 +868,137 @@ impl ArmBreakpointManager {
         Ok(next_pc & !1)
     }
 
+    /// Return the index of an unused hardware FPB comparator slot on `core_idx` (excluding any
+    /// active Core 0 `PSM.frce_off` helper trap slot).
+    pub fn find_free_temp_hw_slot(&self, core_idx: usize) -> Option<usize> {
+        let table = self.cores.get(core_idx)?;
+        for (slot_idx, entry) in table.hw_slots.iter().enumerate().rev() {
+            if entry.is_some() {
+                continue;
+            }
+            if core_idx == 0 && self.armed_core0_trap_slot == Some(slot_idx) {
+                continue;
+            }
+            return Some(slot_idx);
+        }
+        None
+    }
+
+    /// Collect all active stop addresses (`hw_slots`, `sw_ram_patches`, and Core 0 helper trap) on `core_idx`.
+    pub fn active_stop_addrs(&self, core_idx: usize) -> Vec<u32> {
+        let mut out = Vec::new();
+        if let Some(table) = self.cores.get(core_idx) {
+            for addr in table.hw_slots.iter().flatten() {
+                out.push((*addr as u32) & !1);
+            }
+            for &addr in table.sw_ram_patches.keys() {
+                out.push((addr as u32) & !1);
+            }
+        }
+        if core_idx == 0 && self.armed_core0_trap_slot.is_some() {
+            if let Some(trap) = self.core1_post_reset_trap_addr {
+                out.push((trap as u32) & !1);
+            }
+        }
+        out
+    }
+
+    /// Execute `vCont;r<start_addr>,<end_addr>` on `core_idx`, fast-forwarding closed basic blocks
+    /// and inline loops via a temporary masked hardware FPB comparator whenever possible before
+    /// falling back to bounded instruction stepping.
+    pub fn step_range_core<H: ArmHardwareOps + ?Sized>(
+        &self,
+        hw: &mut H,
+        core_idx: usize,
+        start_addr: u32,
+        end_addr: u32,
+        max_steps: usize,
+    ) -> Result<u32, String> {
+        let norm_start = start_addr & !1;
+        let norm_end = end_addr & !1;
+        let total_limit = max_steps.max(1);
+
+        let mut cur_pc = hw.raw_read_pc(core_idx)? & !1;
+        let mut steps_taken = 0usize;
+
+        // If starting directly on an armed breakpoint or outside `[norm_start, norm_end)`, step once first.
+        if cur_pc < norm_start
+            || cur_pc >= norm_end
+            || self.has_breakpoint_at(core_idx, cur_pc as u64)
+            || (core_idx == 0 && self.core1_post_reset_trap_addr == Some(cur_pc as u64))
+        {
+            cur_pc = self.step_core(hw, core_idx)? & !1;
+            steps_taken += 1;
+        }
+
+        if steps_taken >= total_limit
+            || cur_pc < norm_start
+            || cur_pc >= norm_end
+            || self.has_breakpoint_at(core_idx, cur_pc as u64)
+        {
+            return Ok(cur_pc);
+        }
+
+        let has_sw_patches = self
+            .cores
+            .get(core_idx)
+            .map(|t| !t.sw_ram_patches.is_empty())
+            .unwrap_or(false);
+        let span = (norm_end - norm_start) as usize;
+        let mut rom_buf = if !has_sw_patches && span > 0 && span <= MAX_STATIC_RANGE_ANALYSIS_BYTES
+        {
+            let mut b = vec![0u8; span];
+            if hw.try_read_rom_bytes(norm_start as u64, &mut b) {
+                Some(b)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let stop_addrs = self.active_stop_addrs(core_idx);
+        let arch = hw.core_arch(core_idx);
+
+        while steps_taken < total_limit && cur_pc >= norm_start && cur_pc < norm_end {
+            if steps_taken > 0
+                && (self.has_breakpoint_at(core_idx, cur_pc as u64)
+                    || (core_idx == 0 && self.core1_post_reset_trap_addr == Some(cur_pc as u64)))
+            {
+                break;
+            }
+
+            if let (Some(ref rom_bytes), Some(free_slot)) =
+                (&rom_buf, self.find_free_temp_hw_slot(core_idx))
+            {
+                let isa = ThumbIsaBackend::new(arch);
+                if let Some(ff_target) =
+                    isa.analyze_range_step(rom_bytes, cur_pc, norm_start, norm_end, &stop_addrs)
+                {
+                    if let Some(landed_pc) =
+                        hw.run_masked_to_hw_breakpoint(core_idx, free_slot, ff_target)?
+                    {
+                        let norm_landed = landed_pc & !1;
+                        if norm_landed != cur_pc {
+                            cur_pc = norm_landed;
+                            steps_taken += 1;
+                            if cur_pc < norm_start || cur_pc >= norm_end {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                    // Disable further fast-forward attempts in this packet if adapter declined or stalled.
+                    rom_buf = None;
+                }
+            }
+
+            cur_pc = self.step_core(hw, core_idx)? & !1;
+            steps_taken += 1;
+        }
+
+        Ok(cur_pc)
+    }
+
     /// Prepare `core_idx` for resuming execution from Debug Halt, stepping past any active
     /// `PC` breakpoint or `WFE`/`WFI` sleep-hint instruction when user breakpoints are armed.
     pub fn prepare_resume<H: ArmHardwareOps + ?Sized>(
@@ -912,7 +1016,8 @@ impl ArmBreakpointManager {
                 } else if self.has_any_user_breakpoints(core_idx) {
                     let mut insn_buf = [0u8; 4];
                     if hw.raw_read_memory(core_idx, pc, &mut insn_buf).is_ok() {
-                        if let Some(sleep_len) = decode_arm_thumb_sleep_hint_len(&insn_buf) {
+                        let isa = ThumbIsaBackend::new(hw.core_arch(core_idx));
+                        if let Some(sleep_len) = isa.decode_sleep_hint_len(&insn_buf) {
                             let next_pc = (pc as u32).wrapping_add(sleep_len) & !1;
                             let _ = hw.raw_write_pc(core_idx, next_pc);
                         }
@@ -1022,6 +1127,7 @@ impl ArmBreakpointManager {
 #[cfg(not(all(target_arch = "arm", target_os = "none")))]
 pub mod probe_backend {
     use super::*;
+    use crate::targets::{create_arm_target_hooks, ArmTargetHooks, TargetCoreMmio};
     use probe_rs::{CoreType, MemoryInterface as _, RegisterId, Session};
     use std::path::Path;
     use std::thread;
@@ -1044,10 +1150,62 @@ pub mod probe_backend {
         Err(err_msg)
     }
 
+    struct SessionTargetMmio<'a> {
+        session: &'a mut Session,
+        core_count: usize,
+    }
+
+    impl TargetCoreMmio for SessionTargetMmio<'_> {
+        fn core_count(&self) -> usize {
+            self.core_count
+        }
+
+        fn core_halted(&mut self, core_idx: usize) -> Result<bool, String> {
+            with_session_core(self.session, core_idx, |core| {
+                core.core_halted().map_err(|e| format!("{:?}", e))
+            })
+        }
+
+        fn read_pc(&mut self, core_idx: usize) -> Result<u32, String> {
+            with_session_core(self.session, core_idx, |core| {
+                core.read_core_reg::<u32>(RegisterId(DCRSR_PC))
+                    .map(|v| v & !1)
+                    .map_err(|e| format!("{:?}", e))
+            })
+        }
+
+        fn read_word_32(&mut self, core_idx: usize, addr: u64) -> Result<u32, String> {
+            with_session_core(self.session, core_idx, |core| {
+                core.read_word_32(addr).map_err(|e| format!("{:?}", e))
+            })
+        }
+
+        fn write_word_32(&mut self, core_idx: usize, addr: u64, value: u32) -> Result<(), String> {
+            with_session_core(self.session, core_idx, |core| {
+                core.write_word_32(addr, value)
+                    .map_err(|e| format!("{:?}", e))
+            })
+        }
+
+        fn flush_core(&mut self, core_idx: usize) -> Result<(), String> {
+            let res = with_session_core(self.session, core_idx, |core| {
+                core.flush().map_err(|e| format!("{:?}", e))?;
+                let _ = core.status();
+                Ok(())
+            });
+            if core_idx > 0 {
+                let _ = self.session.core(0);
+            }
+            res
+        }
+    }
+
     struct SessionHwAccess<'a> {
         session: &'a mut Session,
         core_archs: &'a [ProcessorArch],
-        is_rp2040: bool,
+        rom_segments: &'a [ElfRomSegment],
+        core_debug_armed: &'a mut [bool],
+        target_hooks: &'a mut dyn ArmTargetHooks,
     }
 
     impl ArmHardwareOps for SessionHwAccess<'_> {
@@ -1058,13 +1216,28 @@ pub mod probe_backend {
                 .unwrap_or(ProcessorArch::Armv6m)
         }
 
+        fn try_read_rom_bytes(&self, addr: u64, buf: &mut [u8]) -> bool {
+            let Some(end) = addr.checked_add(buf.len() as u64) else {
+                return false;
+            };
+            for seg in self.rom_segments {
+                let seg_end = seg.vaddr.saturating_add(seg.data.len() as u64);
+                if addr >= seg.vaddr && end <= seg_end {
+                    let start_off = (addr - seg.vaddr) as usize;
+                    buf.copy_from_slice(&seg.data[start_off..start_off + buf.len()]);
+                    return true;
+                }
+            }
+            false
+        }
+
         fn raw_read_memory(
             &mut self,
             core_idx: usize,
             addr: u64,
             buf: &mut [u8],
         ) -> Result<(), String> {
-            if buf.is_empty() {
+            if buf.is_empty() || self.try_read_rom_bytes(addr, buf) {
                 return Ok(());
             }
             with_session_core(self.session, core_idx, |core| {
@@ -1107,7 +1280,10 @@ pub mod probe_backend {
 
         fn raw_read_pc(&mut self, core_idx: usize) -> Result<u32, String> {
             with_session_core(self.session, core_idx, |core| {
-                core.read_core_reg::<u32>(RegisterId(DCRSR_PC))
+                core.write_word_32(CORTEX_M_DCRSR_ADDR, DCRSR_PC as u32)
+                    .map_err(|e| format!("{:?}", e))?;
+                core.read_word_32(CORTEX_M_DCRDR_ADDR)
+                    .map(|v| v & !1)
                     .map_err(|e| format!("{:?}", e))
             })
         }
@@ -1129,18 +1305,78 @@ pub mod probe_backend {
         }
 
         fn raw_step_core(&mut self, core_idx: usize) -> Result<u32, String> {
-            with_session_core(self.session, core_idx, |core| match core.step() {
-                Ok(info) => Ok((info.pc as u32) & !1),
-                Err(step_err) => {
-                    // If `C_STEP` ever enters sleep or stalls, force Debug Halt immediately so
-                    // `C_MASKINTS` / `C_STEP` never remain latched on the target core.
-                    if let Ok(halted_info) = core.halt(Duration::from_millis(50)) {
-                        Ok((halted_info.pc as u32) & !1)
-                    } else {
-                        Err(format!("{:?}", step_err))
-                    }
+            with_session_core(self.session, core_idx, |core| {
+                let _ =
+                    core.write_word_32(CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_HALT_MASKINTS);
+                core.write_word_32(CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_STEP_MASKINTS)
+                    .map_err(|e| format!("{:?}", e))?;
+                let dhcsr = core
+                    .read_word_32(CORTEX_M_DHCSR_ADDR)
+                    .map_err(|e| format!("{:?}", e))?;
+                if (dhcsr & CORTEX_M_DHCSR_S_HALT_MASK) == 0
+                    && core
+                        .wait_for_core_halted(Duration::from_millis(50))
+                        .is_err()
+                {
+                    let halted_info = core
+                        .halt(Duration::from_millis(50))
+                        .map_err(|e| format!("{:?}", e))?;
+                    let _ = core.write_word_32(CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_HALT);
+                    return Ok((halted_info.pc as u32) & !1);
                 }
+                let _ = core.write_word_32(CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_HALT);
+                core.write_word_32(CORTEX_M_DCRSR_ADDR, DCRSR_PC as u32)
+                    .map_err(|e| format!("{:?}", e))?;
+                let new_pc = core
+                    .read_word_32(CORTEX_M_DCRDR_ADDR)
+                    .map_err(|e| format!("{:?}", e))?;
+                Ok(new_pc & !1)
             })
+        }
+
+        fn run_masked_to_hw_breakpoint(
+            &mut self,
+            core_idx: usize,
+            slot_idx: usize,
+            target_pc: u32,
+        ) -> Result<Option<u32>, String> {
+            let norm_target = (target_pc & !1) as u64;
+            let comp_addr = CORTEX_M_BP_COMP0_ADDR + (slot_idx as u64) * 4;
+            let landed = with_session_core(self.session, core_idx, |core| {
+                core.write_word_32(CORTEX_M_BP_CTRL_ADDR, CORTEX_M_BP_CTRL_KEY_ENABLE)
+                    .map_err(|e| format!("{:?}", e))?;
+                core.set_hw_breakpoint_unit(slot_idx, norm_target)
+                    .map_err(|e| format!("{:?}", e))?;
+                // Assert `C_MASKINTS = 1` while `C_HALT == 1`, then release `C_HALT` with `C_MASKINTS = 1`
+                // so SysTick/PendSV/external IRQs cannot preempt the fast-forwarded basic block or loop.
+                core.write_word_32(CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_HALT_MASKINTS)
+                    .map_err(|e| format!("{:?}", e))?;
+                core.write_word_32(CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_ENABLE_MASKINTS)
+                    .map_err(|e| format!("{:?}", e))?;
+                core.flush().map_err(|e| format!("{:?}", e))?;
+
+                let dhcsr = core
+                    .read_word_32(CORTEX_M_DHCSR_ADDR)
+                    .map_err(|e| format!("{:?}", e))?;
+                if (dhcsr & CORTEX_M_DHCSR_S_HALT_MASK) == 0
+                    && core
+                        .wait_for_core_halted(Duration::from_millis(20))
+                        .is_err()
+                {
+                    let _ = core.halt(Duration::from_millis(50));
+                }
+
+                // Clear temporary comparator slot and clear `C_MASKINTS` while halted (`C_HALT == 1`).
+                let _ = core.write_word_32(comp_addr, 0);
+                let _ = core.write_word_32(CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_HALT);
+                core.write_word_32(CORTEX_M_DCRSR_ADDR, DCRSR_PC as u32)
+                    .map_err(|e| format!("{:?}", e))?;
+                let halted_pc = core
+                    .read_word_32(CORTEX_M_DCRDR_ADDR)
+                    .map_err(|e| format!("{:?}", e))?;
+                Ok(Some(halted_pc & !1))
+            })?;
+            Ok(landed)
         }
 
         fn set_interrupt_mask(&mut self, core_idx: usize, masked: bool) -> Result<(), String> {
@@ -1158,19 +1394,13 @@ pub mod probe_backend {
 
         fn raw_resume_core(&mut self, core_idx: usize) -> Result<(), String> {
             with_session_core(self.session, core_idx, |core| {
-                // Write `DHCSR = DBGKEY | C_DEBUGEN` directly rather than calling `probe_rs::Core::run()`,
-                // because `probe-rs` `armv6m::run()` unconditionally invokes `self.step()?` with
                 // Clear `C_MASKINTS` while `C_HALT = 1` first (ARMv6-M requires `C_HALT == 1`
-                // whenever modifying `C_MASKINTS`), then release `C_HALT` via `DHCSR` without calling
-                // `probe_rs::Core::run()`, which writes `C_MASKINTS = 1` and hangs on `WFE`/`WFI` (`WORM-LITHE-ENCHYTRAEID-678`).
-                if core.core_halted().unwrap_or(false) {
-                    let _ = core.write_word_32(CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_HALT);
-                }
+                // whenever modifying `C_MASKINTS`), then release `C_HALT` via `DHCSR` in a single
+                // batched SWD flush without calling `probe_rs::Core::run()` (`WORM-LITHE-ENCHYTRAEID-678`).
+                let _ = core.write_word_32(CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_HALT);
                 core.write_word_32(CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_ENABLE)
                     .map_err(|e| format!("{:?}", e))?;
-                core.flush().map_err(|e| format!("{:?}", e))?;
-                let _ = core.status();
-                Ok(())
+                core.flush().map_err(|e| format!("{:?}", e))
             })
         }
 
@@ -1180,19 +1410,27 @@ pub mod probe_backend {
             slot_idx: usize,
             addr: u64,
         ) -> Result<(), String> {
-            let program_slot = |session: &mut Session| -> Result<(), String> {
+            let already_armed = self
+                .core_debug_armed
+                .get(core_idx)
+                .copied()
+                .unwrap_or(false)
+                && core_idx == 0;
+            let program_slot = |session: &mut Session, fast_path: bool| -> Result<(), String> {
                 with_session_core(session, core_idx, |core| {
-                    let dhcsr = core
-                        .read_word_32(CORTEX_M_DHCSR_ADDR)
-                        .map_err(|e| format!("{:?}", e))?;
-                    if (dhcsr & 1) == 0 {
-                        let dhcsr_enable = if (dhcsr & CORTEX_M_DHCSR_S_HALT_MASK) != 0 {
-                            CORTEX_M_DHCSR_DBGKEY_HALT
-                        } else {
-                            CORTEX_M_DHCSR_DBGKEY_ENABLE
-                        };
-                        core.write_word_32(CORTEX_M_DHCSR_ADDR, dhcsr_enable)
+                    if !fast_path {
+                        let dhcsr = core
+                            .read_word_32(CORTEX_M_DHCSR_ADDR)
                             .map_err(|e| format!("{:?}", e))?;
+                        if (dhcsr & 1) == 0 {
+                            let dhcsr_enable = if (dhcsr & CORTEX_M_DHCSR_S_HALT_MASK) != 0 {
+                                CORTEX_M_DHCSR_DBGKEY_HALT
+                            } else {
+                                CORTEX_M_DHCSR_DBGKEY_ENABLE
+                            };
+                            core.write_word_32(CORTEX_M_DHCSR_ADDR, dhcsr_enable)
+                                .map_err(|e| format!("{:?}", e))?;
+                        }
                     }
                     core.write_word_32(CORTEX_M_BP_CTRL_ADDR, CORTEX_M_BP_CTRL_KEY_ENABLE)
                         .map_err(|e| format!("{:?}", e))?;
@@ -1200,16 +1438,20 @@ pub mod probe_backend {
                         .map_err(|e| format!("{:?}", e))?;
                     core.flush().map_err(|e| format!("{:?}", e))?;
 
-                    let dhcsr_after = core
-                        .read_word_32(CORTEX_M_DHCSR_ADDR)
-                        .map_err(|e| format!("{:?}", e))?;
-                    let bp_ctrl_after = core
-                        .read_word_32(CORTEX_M_BP_CTRL_ADDR)
-                        .map_err(|e| format!("{:?}", e))?;
                     let comp_addr = CORTEX_M_BP_COMP0_ADDR + (slot_idx as u64) * 4;
                     let comp_val = core
                         .read_word_32(comp_addr)
                         .map_err(|e| format!("{:?}", e))?;
+                    let (dhcsr_after, bp_ctrl_after) = if fast_path && (comp_val & 1) != 0 {
+                        (1u32, CORTEX_M_BP_CTRL_KEY_ENABLE)
+                    } else {
+                        (
+                            core.read_word_32(CORTEX_M_DHCSR_ADDR)
+                                .map_err(|e| format!("{:?}", e))?,
+                            core.read_word_32(CORTEX_M_BP_CTRL_ADDR)
+                                .map_err(|e| format!("{:?}", e))?,
+                        )
+                    };
                     if !are_hw_breakpoint_registers_armed(
                         dhcsr_after,
                         bp_ctrl_after,
@@ -1224,28 +1466,35 @@ pub mod probe_backend {
                     Ok(())
                 })
             };
-            match program_slot(self.session) {
+            let res = match program_slot(self.session, already_armed) {
                 Ok(()) => Ok(()),
                 Err(_) if core_idx == 0 => {
                     let _ = self.session.core(0);
-                    program_slot(self.session)
+                    program_slot(self.session, false)
                 }
                 Err(err) => Err(err),
+            };
+            if res.is_ok() {
+                if let Some(flag) = self.core_debug_armed.get_mut(core_idx) {
+                    *flag = true;
+                }
             }
+            res
         }
 
         fn clear_hw_breakpoint_slot(
             &mut self,
             core_idx: usize,
             slot_idx: usize,
-            addr: u64,
+            _addr: u64,
         ) -> Result<(), String> {
             with_session_core(self.session, core_idx, |core| {
+                // Write `0` directly to `BP_COMP[slot_idx]` (`1` SWD write) instead of calling
+                // `probe_rs::Core::clear_hw_breakpoint`, which reads `BP_CTRL` + all `BP_COMPn` slots.
                 let comp_addr = CORTEX_M_BP_COMP0_ADDR + (slot_idx as u64) * 4;
-                let _ = core.clear_hw_breakpoint(addr);
-                let _ = core.write_word_32(comp_addr, 0);
-                let _ = core.flush();
-                Ok(())
+                core.write_word_32(comp_addr, 0)
+                    .map_err(|e| format!("{:?}", e))?;
+                core.flush().map_err(|e| format!("{:?}", e))
             })
         }
 
@@ -1255,6 +1504,11 @@ pub mod probe_backend {
             slots: &[Option<u64>],
         ) -> Result<bool, String> {
             if !slots.iter().any(Option::is_some) {
+                return Ok(false);
+            }
+            // Core 0 FPB registers are only cleared on MCU reset (`reset_and_halt_core` / `reset_and_run_core`,
+            // which clear `core_debug_armed[0]`). Skip redundant 4-register SWD readbacks on every `BL` step-over!
+            if core_idx == 0 && self.core_debug_armed.first().copied().unwrap_or(false) {
                 return Ok(false);
             }
             let max_attempts = if core_idx > 0 {
@@ -1342,6 +1596,9 @@ pub mod probe_backend {
                 });
                 match res {
                     Ok(rearmed) => {
+                        if let Some(flag) = self.core_debug_armed.get_mut(core_idx) {
+                            *flag = true;
+                        }
                         if core_idx > 0 {
                             let _ = self.session.core(0);
                         }
@@ -1356,33 +1613,12 @@ pub mod probe_backend {
         }
 
         fn release_secondary_bootrom_if_halted(&mut self) {
-            if !self.is_rp2040 || self.core_archs.len() < 2 {
-                return;
-            }
-            let _ = with_session_core(self.session, 1, |core1| {
-                if core1.core_halted().unwrap_or(false) {
-                    let c1_pc = core1
-                        .read_core_reg::<u32>(RegisterId(DCRSR_PC))
-                        .unwrap_or(0)
-                        & !1;
-                    if c1_pc < RP2040_FLASH_BASE_ADDR {
-                        if let Ok(demcr) = core1.read_word_32(CORTEX_M_DEMCR_ADDR) {
-                            if (demcr & CORTEX_M_DEMCR_VC_CORERESET_MASK) != 0 {
-                                let _ = core1.write_word_32(
-                                    CORTEX_M_DEMCR_ADDR,
-                                    demcr & !CORTEX_M_DEMCR_VC_CORERESET_MASK,
-                                );
-                            }
-                        }
-                        let _ =
-                            core1.write_word_32(CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_ENABLE);
-                        let _ = core1.flush();
-                        let _ = core1.status();
-                    }
-                }
-                Ok(())
-            });
-            let _ = self.session.core(0);
+            let mut mmio = SessionTargetMmio {
+                session: self.session,
+                core_count: self.core_archs.len(),
+            };
+            self.target_hooks
+                .release_secondary_bootrom_if_halted(&mut mmio);
         }
     }
 
@@ -1470,12 +1706,15 @@ pub mod probe_backend {
         session: Session,
         chip: String,
         core_archs: Vec<ProcessorArch>,
+        isa_backends: Vec<Box<dyn InstructionSetBackend>>,
         core_layouts: Vec<TargetRegisterLayout>,
         core0_reset_addr: Option<u64>,
         core1_reset_addr: Option<u64>,
         bp_mgr: ArmBreakpointManager,
         halted_reg_cache: Vec<BTreeMap<u16, u32>>,
-        core1_left_bootrom: bool,
+        halted_sram_cache: HaltedSramCache,
+        core_debug_armed: Vec<bool>,
+        target_hooks: Box<dyn ArmTargetHooks>,
         rom_segments: Vec<ElfRomSegment>,
     }
 
@@ -1501,9 +1740,9 @@ pub mod probe_backend {
                 return Ok(halted_pc);
             }
 
-            // On chips with a Mask Boot ROM (e.g. RP2040 halting at 0x0000_00EA before boot2 enables XIP),
-            // set a temporary hardware comparator on the highest FPB unit for `Reset_Handler`, run through
-            // boot2, and clear that unit cleanly.
+            // On chips with a Mask Boot ROM (e.g. halting prior to XIP stage-2 boot), set a temporary
+            // hardware comparator on the highest FPB unit for `Reset_Handler`, run through the ROM
+            // bootloader, and clear that comparator cleanly.
             let temp_slot =
                 (core.available_breakpoint_units().unwrap_or(4) as usize).saturating_sub(1);
             if let Ok(dhcsr) = core.read_word_32(CORTEX_M_DHCSR_ADDR) {
@@ -1567,6 +1806,7 @@ pub mod probe_backend {
             }
 
             let mut core_archs = Vec::with_capacity(cores);
+            let mut isa_backends: Vec<Box<dyn InstructionSetBackend>> = Vec::with_capacity(cores);
             let mut core_layouts = Vec::with_capacity(cores);
             let mut bp_units = Vec::with_capacity(cores);
             let (core0_arch, core0_fpu, core0_units) = {
@@ -1574,20 +1814,30 @@ pub mod probe_backend {
                     .core(0)
                     .map_err(|e| format!("Failed to inspect Core 0: {:?}", e))?;
                 let arch = map_probe_core_type(core0.core_type())?;
+                if let Ok(dhcsr) = core0.read_word_32(CORTEX_M_DHCSR_ADDR) {
+                    if (dhcsr & 1) == 0 {
+                        let dhcsr_enable = if (dhcsr & CORTEX_M_DHCSR_S_HALT_MASK) != 0 {
+                            CORTEX_M_DHCSR_DBGKEY_HALT
+                        } else {
+                            CORTEX_M_DHCSR_DBGKEY_ENABLE
+                        };
+                        let _ = core0.write_word_32(CORTEX_M_DHCSR_ADDR, dhcsr_enable);
+                        let _ = core0.flush();
+                    }
+                }
                 let has_fpu = core0.fpu_support().unwrap_or(false);
-                let units = core0.available_breakpoint_units().unwrap_or(4) as usize;
+                let units =
+                    resolve_arm_hw_breakpoint_units(arch, core0.available_breakpoint_units());
                 (arch, has_fpu, units)
             };
             core_archs.push(core0_arch);
+            isa_backends.push(Box::new(ThumbIsaBackend::new(core0_arch)));
             core_layouts.push(build_arm_cortex_m_register_layout(core0_arch, core0_fpu));
             bp_units.push(core0_units);
 
             for &(idx, core_type) in listed_cores.iter().skip(1) {
                 let arch = map_probe_core_type(core_type)?;
-                let default_units = match arch {
-                    ProcessorArch::Armv6m => 4,
-                    ProcessorArch::Armv7m | ProcessorArch::Armv8m => 8,
-                };
+                let default_units = default_arm_hw_breakpoint_units(arch);
                 // Secondary cores may be held in hardware reset at attach/reset time; avoid
                 // sending SWD Multidrop TARGETSEL right after reset, or fall back cleanly if
                 // the secondary core DAP is not yet powered up.
@@ -1595,30 +1845,36 @@ pub mod probe_backend {
                     (false, core0_units.min(default_units))
                 } else {
                     let inspected = with_session_core(&mut session, idx, |sec_core| {
+                        if let Ok(dhcsr) = sec_core.read_word_32(CORTEX_M_DHCSR_ADDR) {
+                            if (dhcsr & 1) == 0 {
+                                let dhcsr_enable = if (dhcsr & CORTEX_M_DHCSR_S_HALT_MASK) != 0 {
+                                    CORTEX_M_DHCSR_DBGKEY_HALT
+                                } else {
+                                    CORTEX_M_DHCSR_DBGKEY_ENABLE
+                                };
+                                let _ = sec_core.write_word_32(CORTEX_M_DHCSR_ADDR, dhcsr_enable);
+                                let _ = sec_core.flush();
+                            }
+                        }
                         let fpu = sec_core.fpu_support().unwrap_or(false);
-                        let u = sec_core
-                            .available_breakpoint_units()
-                            .unwrap_or(default_units as u32)
-                            as usize;
+                        let u = resolve_arm_hw_breakpoint_units(
+                            arch,
+                            sec_core.available_breakpoint_units(),
+                        );
                         Ok((fpu, u))
                     });
                     let _ = session.core(0);
                     inspected.unwrap_or((false, core0_units.min(default_units)))
                 };
                 core_archs.push(arch);
+                isa_backends.push(Box::new(ThumbIsaBackend::new(arch)));
                 core_layouts.push(build_arm_cortex_m_register_layout(arch, has_fpu));
                 bp_units.push(units);
             }
 
-            // On RP2040, `embassy_rp::multicore::spawn_core1` pulses `PSM.frce_off.proc1` (wiping Core 1's
-            // BPU comparators) right before draining the SIO FIFO to launch `Core1_Reset_Handler`.
-            let rp2040_psm_trap = if chip.eq_ignore_ascii_case("rp2040") {
-                elf_path.and_then(|p| {
-                    tool_common::resolve_breakpoint_target(p, "multicore.rs:247").ok()
-                })
-            } else {
-                None
-            };
+            let target_hooks = create_arm_target_hooks(chip);
+            let secondary_reset_trap = target_hooks.resolve_secondary_reset_trap_addr(elf_path);
+            let sram_policy = target_hooks.sram_cache_policy();
 
             let mut rom_segments = load_elf_rom_segments(elf_path);
             if !rom_segments.is_empty() {
@@ -1646,12 +1902,15 @@ pub mod probe_backend {
                 session,
                 chip: chip.to_string(),
                 core_archs,
+                isa_backends,
                 core_layouts,
                 core0_reset_addr,
                 core1_reset_addr,
-                bp_mgr: ArmBreakpointManager::new(&bp_units, rp2040_psm_trap),
+                bp_mgr: ArmBreakpointManager::new(&bp_units, secondary_reset_trap),
                 halted_reg_cache: vec![BTreeMap::new(); core_count],
-                core1_left_bootrom: false,
+                halted_sram_cache: HaltedSramCache::with_policy(sram_policy),
+                core_debug_armed: vec![false; core_count],
+                target_hooks,
                 rom_segments,
             };
             backend.configure_target_debug_peripherals();
@@ -1677,37 +1936,23 @@ pub mod probe_backend {
             if let Some(cache) = self.halted_reg_cache.get_mut(core_idx) {
                 cache.clear();
             }
+            self.halted_sram_cache.clear();
         }
 
         fn clear_all_reg_caches(&mut self) {
             for cache in &mut self.halted_reg_cache {
                 cache.clear();
             }
+            self.halted_sram_cache.clear();
         }
 
-        /// Configure chip-specific debug-pause peripherals (e.g. RP2040 `TIMER.DBGPAUSE = DBG0`) and
-        /// clear lingering `DEMCR.VC_CORERESET` vector catches so Core 0 `.await` timers and `spawn_core1`
-        /// FIFO handshakes never deadlock or trigger stuck-task resets during dual-core GDB sessions.
+        /// Delegate SoC debug-pause peripheral setup and `DEMCR.VC_CORERESET` cleanup to [`ArmTargetHooks`].
         fn configure_target_debug_peripherals(&mut self) {
-            let is_rp2040 = self.chip.eq_ignore_ascii_case("rp2040");
-            let _ = with_session_core(&mut self.session, 0, |core0| {
-                if is_rp2040 {
-                    let _ = core0.write_word_32(
-                        RP2040_TIMER_DBGPAUSE_ADDR,
-                        RP2040_TIMER_DBGPAUSE_CORE0_ONLY,
-                    );
-                }
-                if let Ok(demcr) = core0.read_word_32(CORTEX_M_DEMCR_ADDR) {
-                    if (demcr & CORTEX_M_DEMCR_VC_CORERESET_MASK) != 0 {
-                        let _ = core0.write_word_32(
-                            CORTEX_M_DEMCR_ADDR,
-                            demcr & !CORTEX_M_DEMCR_VC_CORERESET_MASK,
-                        );
-                    }
-                }
-                let _ = core0.flush();
-                Ok(())
-            });
+            let mut mmio = SessionTargetMmio {
+                session: &mut self.session,
+                core_count: self.core_archs.len(),
+            };
+            self.target_hooks.configure_debug_peripherals(&mut mmio);
         }
 
         /// Phase 1 of [`DebugBackend::step_core`]: delegate single-stepping to [`ArmBreakpointManager`]
@@ -1715,12 +1960,13 @@ pub mod probe_backend {
         /// restored before stepping and re-inserted afterward.
         fn step_core_with_sw_patches(&mut self, core_idx: usize) -> Result<u32, String> {
             self.clear_reg_cache(core_idx);
-            let is_rp2040 = self.chip.eq_ignore_ascii_case("rp2040");
             let next_pc = {
                 let mut hw = SessionHwAccess {
                     session: &mut self.session,
                     core_archs: &self.core_archs,
-                    is_rp2040,
+                    rom_segments: &self.rom_segments,
+                    core_debug_armed: &mut self.core_debug_armed,
+                    target_hooks: self.target_hooks.as_mut(),
                 };
                 self.bp_mgr.step_core(&mut hw, core_idx)?
             };
@@ -1763,111 +2009,111 @@ pub mod probe_backend {
             Ok((pc, got_insn))
         }
 
-        /// Phase 3 of [`DebugBackend::step_core`]: either deterministically advance `DCRSR_PC` past an
-        /// ARM Thumb/Thumb-2 `WFE`/`WFI` sleep hint (avoiding `CoreStatus::Sleeping` lockups when
-        /// `DHCSR.C_MASKINTS = 1`) or disarm matching FPB comparators, pulse `DHCSR.C_STEP | C_MASKINTS`,
-        /// read the resulting `PC`, and re-arm the FPB comparators.
+        /// Phase 3 of [`DebugBackend::step_core`]: either deterministically advance `DCRSR_PC` past a
+        /// decoded sleep hint (`WFE`/`WFI`, invoking [`ArmTargetHooks::on_step_sleep_hint`]) or disarm
+        /// matching FPB comparators, pulse `DHCSR.C_STEP | C_MASKINTS`, read the resulting `PC`, and
+        /// re-arm the FPB comparators.
         ///
         /// Returns `(final_pc, bypassed_sleep_hint)`.
         fn advance_sleep_hint_or_hw_step(
-            core: &mut probe_rs::Core<'_>,
+            session: &mut Session,
+            core_count: usize,
             core_idx: usize,
-            is_rp2040: bool,
+            isa: &dyn InstructionSetBackend,
+            target_hooks: &mut dyn ArmTargetHooks,
             pc: u64,
             insn_opt: Option<[u8; 4]>,
             bp_mgr_ref: &ArmBreakpointManager,
         ) -> Result<(u32, bool), String> {
             if let Some(insn_buf) = insn_opt {
-                if let Some(sleep_len) = decode_arm_thumb_sleep_hint_len(&insn_buf) {
+                if let Some(sleep_len) = isa.decode_sleep_hint_len(&insn_buf) {
                     let target_pc = (pc as u32).wrapping_add(sleep_len) & !1;
-                    if !core.core_halted().unwrap_or(false) {
-                        let _ = core.halt(Duration::from_millis(50));
+                    with_session_core(session, core_idx, |core| {
+                        if !core.core_halted().unwrap_or(false) {
+                            let _ = core.halt(Duration::from_millis(50));
+                        }
+                        Ok(())
+                    })?;
+                    {
+                        let mut mmio = SessionTargetMmio {
+                            session,
+                            core_count,
+                        };
+                        target_hooks.on_step_sleep_hint(core_idx, &mut mmio);
                     }
-                    if is_rp2040 && core_idx == 0 {
-                        // Allow the RP2040 1 MHz hardware timer to advance briefly while stepping
-                        // across `WFE`/`WFI` so pending `embassy_time` alarms mature and wake tasks
-                        // on the next `Executor::poll()` instead of spinning indefinitely at `wfe()`.
-                        let _ = core.write_word_32(RP2040_TIMER_DBGPAUSE_ADDR, 0);
-                        let _ = core.flush();
-                        thread::sleep(Duration::from_millis(WFE_STEP_TIMER_ADVANCE_MS));
-                        let _ = core.write_word_32(
-                            RP2040_TIMER_DBGPAUSE_ADDR,
-                            RP2040_TIMER_DBGPAUSE_CORE0_ONLY,
-                        );
-                    }
-                    core.write_core_reg(RegisterId(DCRSR_PC), target_pc)
-                        .map_err(|e| format!("{:?}", e))?;
+                    with_session_core(session, core_idx, |core| {
+                        core.write_core_reg(RegisterId(DCRSR_PC), target_pc)
+                            .map_err(|e| format!("{:?}", e))
+                    })?;
                     return Ok((target_pc, true));
                 }
             }
 
-            // Temporarily disarm any hardware FPB comparator at `pc` so `C_STEP` advances instead of re-trapping.
-            let mut disarmed_slots: Vec<usize> = Vec::new();
-            if let Some(table) = bp_mgr_ref.cores.get(core_idx) {
-                for (slot_idx, entry) in table.hw_slots.iter().enumerate() {
-                    if *entry == Some(pc) {
-                        if core.clear_hw_breakpoint(pc).is_err() {
+            with_session_core(session, core_idx, |core| {
+                // Temporarily disarm any hardware FPB comparator at `pc` so `C_STEP` advances instead of re-trapping.
+                let mut disarmed_slots: Vec<usize> = Vec::new();
+                if let Some(table) = bp_mgr_ref.cores.get(core_idx) {
+                    for (slot_idx, entry) in table.hw_slots.iter().enumerate() {
+                        if *entry == Some(pc) {
                             let comp_addr = CORTEX_M_BP_COMP0_ADDR + (slot_idx as u64) * 4;
                             let _ = core.write_word_32(comp_addr, 0);
-                            let _ = core.flush();
+                            disarmed_slots.push(slot_idx);
                         }
-                        disarmed_slots.push(slot_idx);
                     }
                 }
-            }
-            if core_idx == 0 && bp_mgr_ref.core1_post_reset_trap_addr == Some(pc) {
-                if let Some(trap_slot) = bp_mgr_ref.armed_core0_trap_slot {
-                    if !disarmed_slots.contains(&trap_slot) {
-                        if core.clear_hw_breakpoint(pc).is_err() {
+                if core_idx == 0 && bp_mgr_ref.core1_post_reset_trap_addr == Some(pc) {
+                    if let Some(trap_slot) = bp_mgr_ref.armed_core0_trap_slot {
+                        if !disarmed_slots.contains(&trap_slot) {
                             let comp_addr = CORTEX_M_BP_COMP0_ADDR + (trap_slot as u64) * 4;
                             let _ = core.write_word_32(comp_addr, 0);
-                            let _ = core.flush();
+                            disarmed_slots.push(trap_slot);
                         }
-                        disarmed_slots.push(trap_slot);
                     }
                 }
-            }
 
-            let step_res = (|| -> Result<u32, String> {
-                let _ =
-                    core.write_word_32(CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_HALT_MASKINTS);
-                core.write_word_32(CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_STEP_MASKINTS)
-                    .map_err(|e| format!("{:?}", e))?;
-                let dhcsr = core
-                    .read_word_32(CORTEX_M_DHCSR_ADDR)
-                    .map_err(|e| format!("{:?}", e))?;
-                if (dhcsr & CORTEX_M_DHCSR_S_HALT_MASK) == 0
-                    && core
-                        .wait_for_core_halted(Duration::from_millis(50))
-                        .is_err()
-                {
-                    let halted_info = core
-                        .halt(Duration::from_millis(50))
+                let step_res = (|| -> Result<u32, String> {
+                    let _ = core
+                        .write_word_32(CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_HALT_MASKINTS);
+                    core.write_word_32(CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_STEP_MASKINTS)
                         .map_err(|e| format!("{:?}", e))?;
-                    return Ok((halted_info.pc as u32) & !1);
-                }
-                core.write_word_32(CORTEX_M_DCRSR_ADDR, DCRSR_PC as u32)
-                    .map_err(|e| format!("{:?}", e))?;
-                let new_pc = core
-                    .read_word_32(CORTEX_M_DCRDR_ADDR)
-                    .map_err(|e| format!("{:?}", e))?;
-                Ok(new_pc & !1)
-            })();
-            // Always clear `C_MASKINTS` while `C_HALT == 1` so subsequent `continue` runs with IRQs unmasked!
-            let _ = core.write_word_32(CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_HALT);
+                    let dhcsr = core
+                        .read_word_32(CORTEX_M_DHCSR_ADDR)
+                        .map_err(|e| format!("{:?}", e))?;
+                    if (dhcsr & CORTEX_M_DHCSR_S_HALT_MASK) == 0
+                        && core
+                            .wait_for_core_halted(Duration::from_millis(50))
+                            .is_err()
+                    {
+                        let halted_info = core
+                            .halt(Duration::from_millis(50))
+                            .map_err(|e| format!("{:?}", e))?;
+                        return Ok((halted_info.pc as u32) & !1);
+                    }
+                    core.write_word_32(CORTEX_M_DCRSR_ADDR, DCRSR_PC as u32)
+                        .map_err(|e| format!("{:?}", e))?;
+                    let new_pc = core
+                        .read_word_32(CORTEX_M_DCRDR_ADDR)
+                        .map_err(|e| format!("{:?}", e))?;
+                    Ok(new_pc & !1)
+                })();
+                // Always clear `C_MASKINTS` while `C_HALT == 1` so subsequent `continue` runs with IRQs unmasked!
+                let _ = core.write_word_32(CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_HALT);
 
-            for slot_idx in disarmed_slots {
-                let _ = core.set_hw_breakpoint_unit(slot_idx, pc);
-            }
-            let _ = core.flush();
-            Ok((step_res?, false))
+                for slot_idx in disarmed_slots {
+                    let _ = core.set_hw_breakpoint_unit(slot_idx, pc);
+                }
+                let _ = core.flush();
+                Ok((step_res?, false))
+            })
         }
 
         /// Phase 4 of [`DebugBackend::step_core`]: assemble all expedited GDB `T05` general-purpose
         /// registers (`r0..r12`, `sp`, `lr`, `xpsr`), preserving architecturally untouched cached
-        /// values across 16-bit Thumb steps and fetching only modified/uncached registers over SWD.
+        /// values via [`InstructionSetBackend::step_dirty_regs`] and fetching only modified/uncached
+        /// registers over SWD.
         fn refresh_expedited_step_regs(
             core: &mut probe_rs::Core<'_>,
+            isa: &dyn InstructionSetBackend,
             pc: u32,
             final_pc: u32,
             insn_opt: Option<[u8; 4]>,
@@ -1881,21 +2127,25 @@ pub mod probe_backend {
 
             if !bypassed_sleep_hint {
                 let dirty = insn_opt.and_then(|insn_buf| {
-                    let hw = u16::from_le_bytes([insn_buf[0], insn_buf[1]]);
-                    thumb16_dirty_core_regs(hw, pc, final_pc, prev_cache.get(&DCRSR_XPSR).copied())
+                    isa.step_dirty_regs(
+                        &insn_buf,
+                        pc,
+                        final_pc,
+                        prev_cache.get(&DCRSR_XPSR).copied(),
+                    )
                 });
                 match dirty {
-                    Some((dirty_gpr_mask, dirty_xpsr)) => {
+                    Some(summary) => {
                         for reg_id in 0..=14u16 {
-                            if (dirty_gpr_mask & (1u32 << reg_id)) != 0 {
+                            if (summary.dirty_gpr_mask & (1u32 << reg_id)) != 0 {
                                 prev_cache.remove(&reg_id);
                             }
                         }
-                        if (dirty_gpr_mask & (1u32 << DCRSR_SP)) != 0 {
+                        if (summary.dirty_gpr_mask & (1u32 << DCRSR_SP)) != 0 {
                             prev_cache.remove(&DCRSR_MSP);
                             prev_cache.remove(&DCRSR_PSP);
                         }
-                        if dirty_xpsr {
+                        if summary.dirty_status_reg {
                             prev_cache.remove(&DCRSR_XPSR);
                         }
                     }
@@ -1939,17 +2189,29 @@ pub mod probe_backend {
         }
 
         fn core_halted(&mut self, core_idx: usize) -> Result<bool, String> {
-            let is_rp2040 = self.chip.eq_ignore_ascii_case("rp2040");
-            let halted = {
-                let mut hw = SessionHwAccess {
-                    session: &mut self.session,
-                    core_archs: &self.core_archs,
-                    is_rp2040,
+            let need_pc = self
+                .halted_reg_cache
+                .get(core_idx)
+                .map(|c| !c.contains_key(&DCRSR_PC))
+                .unwrap_or(false);
+            let (halted, opt_pc) = with_session_core(&mut self.session, core_idx, |core| {
+                let h = core.core_halted().map_err(|e| format!("{:?}", e))?;
+                let pc = if h && need_pc {
+                    core.write_word_32(CORTEX_M_DCRSR_ADDR, DCRSR_PC as u32)
+                        .ok()
+                        .and_then(|()| core.read_word_32(CORTEX_M_DCRDR_ADDR).ok())
+                        .map(|v| v & !1)
+                } else {
+                    None
                 };
-                hw.raw_core_halted(core_idx)?
-            };
+                Ok((h, pc))
+            })?;
             if !halted {
                 self.clear_reg_cache(core_idx);
+            } else if let Some(pc) = opt_pc {
+                if let Some(cache) = self.halted_reg_cache.get_mut(core_idx) {
+                    cache.insert(DCRSR_PC, pc);
+                }
             }
             Ok(halted)
         }
@@ -1965,25 +2227,23 @@ pub mod probe_backend {
             if let Some(cache) = self.halted_reg_cache.get_mut(core_idx) {
                 cache.insert(DCRSR_PC, pc);
             }
-            if core_idx == 1 && pc >= RP2040_FLASH_BASE_ADDR {
-                self.core1_left_bootrom = true;
-            }
+            self.target_hooks.observe_core_pc(core_idx, pc);
             Ok(pc)
         }
 
         fn resume_core(&mut self, core_idx: usize) -> Result<(), String> {
             self.clear_reg_cache(core_idx);
-            let is_rp2040 = self.chip.eq_ignore_ascii_case("rp2040");
-            let check_bootrom = core_idx == 0 && is_rp2040 && !self.core1_left_bootrom;
+            let check_bootrom = self
+                .target_hooks
+                .needs_bootrom_release_check_on_resume(core_idx, self.core_archs.len());
             let mut hw = SessionHwAccess {
                 session: &mut self.session,
                 core_archs: &self.core_archs,
-                is_rp2040,
+                rom_segments: &self.rom_segments,
+                core_debug_armed: &mut self.core_debug_armed,
+                target_hooks: self.target_hooks.as_mut(),
             };
             if check_bootrom {
-                // If Core 1 was halted in Mask Boot ROM (`PC < 0x1000_0000`) by a Dual-Core GDB attach
-                // before Core 0 calls `spawn_core1`, release Core 1's Boot ROM FIFO loop (and clear
-                // `DEMCR.VC_CORERESET`) so Core 0's `bootstrap_core1` handshake never deadlocks!
                 hw.release_secondary_bootrom_if_halted();
             }
             let _ = self.bp_mgr.prepare_resume(&mut hw, core_idx);
@@ -2015,36 +2275,56 @@ pub mod probe_backend {
             let cached_pc = prev_cache.get(&DCRSR_PC).copied();
             self.clear_reg_cache(core_idx);
 
-            let is_rp2040 = self.chip.eq_ignore_ascii_case("rp2040");
+            let core_count = self.core_archs.len();
+            let fallback_isa = ThumbIsaBackend::new(
+                self.core_archs
+                    .get(core_idx)
+                    .copied()
+                    .unwrap_or(ProcessorArch::Armv6m),
+            );
+            let isa_ref: &dyn InstructionSetBackend = self
+                .isa_backends
+                .get(core_idx)
+                .map(|b| b.as_ref())
+                .unwrap_or(&fallback_isa);
             let rom_segs = &self.rom_segments;
             let bp_mgr_ref = &self.bp_mgr;
-            let (next_pc, mut updated_cache) =
-                with_session_core(&mut self.session, core_idx, |core| {
-                    // Phase 2: Resolve current `PC` and fetch the 4-byte instruction window (ELF ROM cache or target RAM).
-                    let (pc, insn_opt) = Self::fetch_step_pc_and_insn(core, cached_pc, rom_segs)?;
 
-                    // Phase 3: Advance deterministically past `WFE`/`WFI` or execute a masked hardware `C_STEP`.
-                    let (final_pc, bypassed_sleep_hint) = Self::advance_sleep_hint_or_hw_step(
-                        core, core_idx, is_rp2040, pc, insn_opt, bp_mgr_ref,
-                    )?;
+            // Phase 2: Resolve current `PC` and fetch the 4-byte instruction window (ELF ROM cache or target RAM).
+            let (pc, insn_opt) = with_session_core(&mut self.session, core_idx, |core| {
+                Self::fetch_step_pc_and_insn(core, cached_pc, rom_segs)
+            })?;
 
-                    // Phase 4: Refresh expedited `T05` general registers (`r0..r12, sp, lr, xpsr`) so GDB never needs `$g`.
-                    let cache_after = Self::refresh_expedited_step_regs(
-                        core,
-                        pc as u32,
-                        final_pc,
-                        insn_opt,
-                        bypassed_sleep_hint,
-                        prev_cache,
-                    );
-                    Ok((final_pc, cache_after))
-                })?;
+            // Phase 3: Advance deterministically past `WFE`/`WFI` or execute a masked hardware `C_STEP`.
+            let (final_pc, bypassed_sleep_hint) = Self::advance_sleep_hint_or_hw_step(
+                &mut self.session,
+                core_count,
+                core_idx,
+                isa_ref,
+                self.target_hooks.as_mut(),
+                pc,
+                insn_opt,
+                bp_mgr_ref,
+            )?;
 
-            updated_cache.insert(DCRSR_PC, next_pc);
+            // Phase 4: Refresh expedited `T05` general registers (`r0..r12, sp, lr, xpsr`) so GDB never needs `$g`.
+            let mut updated_cache = with_session_core(&mut self.session, core_idx, |core| {
+                Ok(Self::refresh_expedited_step_regs(
+                    core,
+                    isa_ref,
+                    pc as u32,
+                    final_pc,
+                    insn_opt,
+                    bypassed_sleep_hint,
+                    prev_cache,
+                ))
+            })?;
+
+            updated_cache.insert(DCRSR_PC, final_pc);
             if let Some(slot) = self.halted_reg_cache.get_mut(core_idx) {
                 *slot = updated_cache;
             }
-            Ok(next_pc)
+            Ok(final_pc)
         }
 
         fn step_range_core(
@@ -2054,106 +2334,23 @@ pub mod probe_backend {
             end_addr: u32,
             max_steps: usize,
         ) -> Result<u32, String> {
-            let norm_start = start_addr & !1;
-            let norm_end = end_addr & !1;
-            // Perform the first step through `bp_mgr.step_core` so any breakpoint or SRAM patch
-            // at the starting `PC` is cleanly disarmed, stepped over, and re-armed.
-            let mut cur_pc = self.step_core(core_idx)? & !1;
-            let total_limit = max_steps.max(1);
-            if total_limit <= 1
-                || cur_pc < norm_start
-                || cur_pc >= norm_end
-                || self.bp_mgr.has_breakpoint_at(core_idx, cur_pc as u64)
-            {
-                return Ok(cur_pc);
-            }
-
-            let has_sw_patches = self
-                .bp_mgr
-                .cores
-                .get(core_idx)
-                .map(|t| !t.sw_ram_patches.is_empty())
-                .unwrap_or(false);
-            if has_sw_patches {
-                for _ in 1..total_limit {
-                    if cur_pc < norm_start
-                        || cur_pc >= norm_end
-                        || self.bp_mgr.has_breakpoint_at(core_idx, cur_pc as u64)
-                    {
-                        break;
-                    }
-                    cur_pc = self.step_core(core_idx)? & !1;
-                }
-                return Ok(cur_pc);
-            }
-
-            // Fast hardware range-stepping path inside a single `session.core(core_idx)` borrow!
             const EXPEDITED_PREFETCH_REGS: &[u16] = &[
                 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, DCRSR_SP, DCRSR_LR, DCRSR_XPSR,
             ];
             self.clear_reg_cache(core_idx);
-            let rom_segs = &self.rom_segments;
-            let bp_mgr_ref = &self.bp_mgr;
-            let (final_pc, prefetched) = with_session_core(&mut self.session, core_idx, |core| {
-                let mut pc = cur_pc;
-                let mut insn_buf = [0u8; 4];
-                for _ in 1..total_limit {
-                    if pc < norm_start
-                        || pc >= norm_end
-                        || bp_mgr_ref.has_breakpoint_at(core_idx, pc as u64)
-                        || (core_idx == 0
-                            && bp_mgr_ref.core1_post_reset_trap_addr == Some(pc as u64))
-                    {
-                        break;
-                    }
-                    let pc_u64 = pc as u64;
-                    let mut got_insn = false;
-                    if let Some(end) = pc_u64.checked_add(4) {
-                        for seg in rom_segs {
-                            let seg_end = seg.vaddr.saturating_add(seg.data.len() as u64);
-                            if pc_u64 >= seg.vaddr && end <= seg_end {
-                                let off = (pc_u64 - seg.vaddr) as usize;
-                                insn_buf.copy_from_slice(&seg.data[off..off + 4]);
-                                got_insn = true;
-                                break;
-                            }
-                        }
-                    }
-                    if !got_insn {
-                        got_insn = core.read_8(pc_u64, &mut insn_buf).is_ok();
-                    }
-                    if got_insn {
-                        if let Some(sleep_len) = decode_arm_thumb_sleep_hint_len(&insn_buf) {
-                            let next_pc = pc.wrapping_add(sleep_len) & !1;
-                            core.write_core_reg(RegisterId(DCRSR_PC), next_pc)
-                                .map_err(|e| format!("{:?}", e))?;
-                            pc = next_pc;
-                            continue;
-                        }
-                    }
-                    core.write_word_32(CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_STEP_MASKINTS)
-                        .map_err(|e| format!("{:?}", e))?;
-                    let dhcsr = core
-                        .read_word_32(CORTEX_M_DHCSR_ADDR)
-                        .map_err(|e| format!("{:?}", e))?;
-                    if (dhcsr & CORTEX_M_DHCSR_S_HALT_MASK) == 0
-                        && core
-                            .wait_for_core_halted(Duration::from_millis(50))
-                            .is_err()
-                    {
-                        if let Ok(halted_info) = core.halt(Duration::from_millis(50)) {
-                            pc = (halted_info.pc as u32) & !1;
-                            break;
-                        }
-                    }
-                    core.write_word_32(CORTEX_M_DCRSR_ADDR, DCRSR_PC as u32)
-                        .map_err(|e| format!("{:?}", e))?;
-                    let raw_next = core
-                        .read_word_32(CORTEX_M_DCRDR_ADDR)
-                        .map_err(|e| format!("{:?}", e))?;
-                    pc = raw_next & !1;
-                }
-                let _ = core.write_word_32(CORTEX_M_DHCSR_ADDR, CORTEX_M_DHCSR_DBGKEY_HALT);
+            let final_pc = {
+                let mut hw = SessionHwAccess {
+                    session: &mut self.session,
+                    core_archs: &self.core_archs,
+                    rom_segments: &self.rom_segments,
+                    core_debug_armed: &mut self.core_debug_armed,
+                    target_hooks: self.target_hooks.as_mut(),
+                };
+                self.bp_mgr
+                    .step_range_core(&mut hw, core_idx, start_addr, end_addr, max_steps)?
+                    & !1
+            };
+            let prefetched = with_session_core(&mut self.session, core_idx, |core| {
                 let mut regs = Vec::with_capacity(EXPEDITED_PREFETCH_REGS.len());
                 for &reg_id in EXPEDITED_PREFETCH_REGS {
                     if core
@@ -2165,7 +2362,7 @@ pub mod probe_backend {
                         }
                     }
                 }
-                Ok((pc, regs))
+                Ok(regs)
             })?;
             if let Some(cache) = self.halted_reg_cache.get_mut(core_idx) {
                 cache.insert(DCRSR_PC, final_pc);
@@ -2178,7 +2375,8 @@ pub mod probe_backend {
 
         fn reset_and_halt_core(&mut self, core_idx: usize) -> Result<u32, String> {
             self.clear_all_reg_caches();
-            self.core1_left_bootrom = false;
+            self.core_debug_armed.fill(false);
+            self.target_hooks.on_target_reset();
             let entry = if core_idx == 0 {
                 self.core0_reset_addr
             } else {
@@ -2186,11 +2384,12 @@ pub mod probe_backend {
             };
             let pc = Self::halt_core_at_entry(&mut self.session, core_idx, entry)?;
             self.configure_target_debug_peripherals();
-            let is_rp2040 = self.chip.eq_ignore_ascii_case("rp2040");
             let mut hw = SessionHwAccess {
                 session: &mut self.session,
                 core_archs: &self.core_archs,
-                is_rp2040,
+                rom_segments: &self.rom_segments,
+                core_debug_armed: &mut self.core_debug_armed,
+                target_hooks: self.target_hooks.as_mut(),
             };
             let _ = self.bp_mgr.ensure_armed(&mut hw, core_idx);
             if let Some(cache) = self.halted_reg_cache.get_mut(core_idx) {
@@ -2201,7 +2400,8 @@ pub mod probe_backend {
 
         fn reset_and_run_core(&mut self, core_idx: usize) -> Result<(), String> {
             self.clear_all_reg_caches();
-            self.core1_left_bootrom = false;
+            self.core_debug_armed.fill(false);
+            self.target_hooks.on_target_reset();
             {
                 let mut core = self.session.core(core_idx).map_err(|e| {
                     format!("Failed to access Core {} for reset: {:?}", core_idx, e)
@@ -2229,11 +2429,12 @@ pub mod probe_backend {
                 })?;
             }
             self.configure_target_debug_peripherals();
-            let is_rp2040 = self.chip.eq_ignore_ascii_case("rp2040");
             let mut hw = SessionHwAccess {
                 session: &mut self.session,
                 core_archs: &self.core_archs,
-                is_rp2040,
+                rom_segments: &self.rom_segments,
+                core_debug_armed: &mut self.core_debug_armed,
+                target_hooks: self.target_hooks.as_mut(),
             };
             self.bp_mgr.ensure_armed(&mut hw, core_idx)?;
             Ok(())
@@ -2248,11 +2449,13 @@ pub mod probe_backend {
                 return Ok(val);
             }
             let val = with_session_core(&mut self.session, core_idx, |core| {
-                core.read_core_reg::<u32>(RegisterId(hw_reg_id))
+                core.write_word_32(CORTEX_M_DCRSR_ADDR, hw_reg_id as u32)
+                    .map_err(|e| format!("{:?}", e))?;
+                core.read_word_32(CORTEX_M_DCRDR_ADDR)
                     .map_err(|e| format!("{:?}", e))
             })?;
-            if core_idx == 1 && hw_reg_id == DCRSR_PC && (val & !1) >= RP2040_FLASH_BASE_ADDR {
-                self.core1_left_bootrom = true;
+            if hw_reg_id == DCRSR_PC {
+                self.target_hooks.observe_core_pc(core_idx, val);
             }
             if let Some(cache) = self.halted_reg_cache.get_mut(core_idx) {
                 cache.insert(hw_reg_id, val);
@@ -2288,7 +2491,7 @@ pub mod probe_backend {
             if !missing.is_empty() {
                 let fetched = with_session_core(&mut self.session, core_idx, |core| {
                     let mut out = Vec::with_capacity(missing.len());
-                    // Secondary cores held in `PSM` hardware reset prior to `spawn_core1` (or cores
+                    // Secondary cores held in SoC hardware reset prior to multicore boot (or cores
                     // queried while briefly running) cannot service `DCRSR` reads; check `core_halted()`
                     // once and issue direct `DCRSR`+`DCRDR` MMIO reads (avoiding 3x USB round-trips per
                     // register in `core.read_core_reg`), falling back to `0` if not halted.
@@ -2312,11 +2515,8 @@ pub mod probe_backend {
                     for (idx, reg_id, opt_val) in items {
                         if let Some(val) = opt_val {
                             results[idx] = val;
-                            if core_idx == 1
-                                && reg_id == DCRSR_PC
-                                && (val & !1) >= RP2040_FLASH_BASE_ADDR
-                            {
-                                self.core1_left_bootrom = true;
+                            if reg_id == DCRSR_PC {
+                                self.target_hooks.observe_core_pc(core_idx, val);
                             }
                             if let Some(cache) = self.halted_reg_cache.get_mut(core_idx) {
                                 cache.insert(reg_id, val);
@@ -2357,11 +2557,12 @@ pub mod probe_backend {
             addr: u64,
             buf: &mut [u8],
         ) -> Result<(), String> {
-            let is_rp2040 = self.chip.eq_ignore_ascii_case("rp2040");
             let mut hw = SessionHwAccess {
                 session: &mut self.session,
                 core_archs: &self.core_archs,
-                is_rp2040,
+                rom_segments: &self.rom_segments,
+                core_debug_armed: &mut self.core_debug_armed,
+                target_hooks: self.target_hooks.as_mut(),
             };
             hw.raw_read_memory(core_idx, addr, buf)
         }
@@ -2373,7 +2574,22 @@ pub mod probe_backend {
             buf: &mut [u8],
         ) -> Result<(), String> {
             if !self.try_read_rom(addr, buf) {
-                self.read_memory(core_idx, addr, buf)?;
+                let session = &mut self.session;
+                let core_archs = &self.core_archs;
+                let rom_segments = &self.rom_segments;
+                let core_debug_armed = &mut self.core_debug_armed;
+                let target_hooks = self.target_hooks.as_mut();
+                self.halted_sram_cache
+                    .read_through(addr, buf, |line_addr, line_buf| {
+                        let mut hw = SessionHwAccess {
+                            session,
+                            core_archs,
+                            rom_segments,
+                            core_debug_armed,
+                            target_hooks,
+                        };
+                        hw.raw_read_memory(core_idx, line_addr, line_buf)
+                    })?;
             }
             if let Some(table) = self.bp_mgr.cores.get(core_idx) {
                 table.mask_memory_read(addr, buf);
@@ -2382,11 +2598,13 @@ pub mod probe_backend {
         }
 
         fn write_memory(&mut self, core_idx: usize, addr: u64, data: &[u8]) -> Result<(), String> {
-            let is_rp2040 = self.chip.eq_ignore_ascii_case("rp2040");
+            self.halted_sram_cache.clear();
             let mut hw = SessionHwAccess {
                 session: &mut self.session,
                 core_archs: &self.core_archs,
-                is_rp2040,
+                rom_segments: &self.rom_segments,
+                core_debug_armed: &mut self.core_debug_armed,
+                target_hooks: self.target_hooks.as_mut(),
             };
             hw.raw_write_memory(core_idx, addr, data)
         }
@@ -2397,32 +2615,35 @@ pub mod probe_backend {
             addr: u64,
             allow_sw_ram: bool,
         ) -> Result<bool, String> {
-            let is_rp2040 = self.chip.eq_ignore_ascii_case("rp2040");
             let mut hw = SessionHwAccess {
                 session: &mut self.session,
                 core_archs: &self.core_archs,
-                is_rp2040,
+                rom_segments: &self.rom_segments,
+                core_debug_armed: &mut self.core_debug_armed,
+                target_hooks: self.target_hooks.as_mut(),
             };
             self.bp_mgr
                 .insert_breakpoint(&mut hw, core_idx, addr, allow_sw_ram)
         }
 
         fn remove_breakpoint(&mut self, core_idx: usize, addr: u64) -> Result<(), String> {
-            let is_rp2040 = self.chip.eq_ignore_ascii_case("rp2040");
             let mut hw = SessionHwAccess {
                 session: &mut self.session,
                 core_archs: &self.core_archs,
-                is_rp2040,
+                rom_segments: &self.rom_segments,
+                core_debug_armed: &mut self.core_debug_armed,
+                target_hooks: self.target_hooks.as_mut(),
             };
             self.bp_mgr.remove_breakpoint(&mut hw, core_idx, addr)
         }
 
         fn clear_all_breakpoints(&mut self, core_idx: usize) -> Result<(), String> {
-            let is_rp2040 = self.chip.eq_ignore_ascii_case("rp2040");
             let mut hw = SessionHwAccess {
                 session: &mut self.session,
                 core_archs: &self.core_archs,
-                is_rp2040,
+                rom_segments: &self.rom_segments,
+                core_debug_armed: &mut self.core_debug_armed,
+                target_hooks: self.target_hooks.as_mut(),
             };
             self.bp_mgr.clear_all(&mut hw, core_idx)
         }
@@ -2432,11 +2653,12 @@ pub mod probe_backend {
         }
 
         fn poll_background_core_maintenance(&mut self, core_idx: usize) -> bool {
-            let is_rp2040 = self.chip.eq_ignore_ascii_case("rp2040");
             let mut hw = SessionHwAccess {
                 session: &mut self.session,
                 core_archs: &self.core_archs,
-                is_rp2040,
+                rom_segments: &self.rom_segments,
+                core_debug_armed: &mut self.core_debug_armed,
+                target_hooks: self.target_hooks.as_mut(),
             };
             self.bp_mgr.poll_maintenance(&mut hw, core_idx)
         }

@@ -123,9 +123,12 @@ pub fn init_core(
 
     if let Some(spawner) = spawner {
         let heartbeat_interval = (timeout_ms / 10).clamp(10, 1000);
-        spawner
+        if spawner
             .spawn(heartbeat_task(cpu_id, heartbeat_interval))
-            .unwrap();
+            .is_err()
+        {
+            crate::target_panic!("Failed to spawn core monitor heartbeat task");
+        }
     }
 }
 
@@ -250,7 +253,7 @@ pub unsafe fn init_vector_table(cpu_id: CpuId) {
         CpuId::Core1 => {
             let current_vtor = CORE0_VTOR.load(Ordering::Acquire);
             if current_vtor == 0 {
-                panic!("Core 0 VTOR must be initialized before Core 1");
+                defmt::panic!("Core 0 VTOR must be initialized before Core 1");
             }
             #[cfg(feature = "dual-core")]
             {
@@ -277,15 +280,15 @@ unsafe fn SysTick() {
     #[allow(clippy::needless_range_loop)]
     for i in 1..NUM_CORES {
         if CORE_MONITORS[i].is_panicked() {
-            panic!("Core {} panicked", i);
+            defmt::panic!("Core {} panicked", i);
         }
     }
 
     CORE_MONITORS[0].check_liveness(CpuId::Core0);
 
-    // Poll RTT down channel for incoming CLI characters
-    if crate::rtt::rtt_has_input() {
-        crate::rtt::RTT_SIGNAL.signal(());
+    // Wake interactive wire shell or control loop whenever down-channel input is queued
+    if ::wire::wire_has_pending_rx() {
+        ::wire::WIRE_RX_SIGNAL.signal(());
     }
 }
 
@@ -324,7 +327,7 @@ impl CoreMonitor for CoreStatus {
                     preempted_pc,
                     preempted_lr
                 );
-                panic!("stuck task");
+                defmt::panic!("stuck task");
             }
             #[cfg(not(all(target_arch = "arm", target_os = "none")))]
             {
@@ -461,7 +464,7 @@ pub async fn core1_command_task(
         let cmd = rx.receive().await;
         match cmd {
             Core1Command::Panic => {
-                panic!("Simulated Core 1 panic");
+                defmt::panic!("Simulated Core 1 panic");
             }
         }
     }
@@ -474,17 +477,17 @@ thread_local! {
 }
 
 /// Trigger a panic/crash on a specific core.
-pub fn trigger_core_panic(core_id: u32) -> Result<(), &'static str> {
+pub fn trigger_core_panic(core_id: u32) -> Result<(), crate::cli::DefStr> {
     #[cfg(all(target_arch = "arm", target_os = "none"))]
     {
         if core_id == 1 {
             CORE1_COMMAND_CHANNEL
                 .sender()
                 .try_send(Core1Command::Panic)
-                .map_err(|_| "Failed to send command to Core 1")?;
+                .map_err(|_| crate::def_str!("Failed to send command to Core 1"))?;
             Ok(())
         } else {
-            panic!("Simulated Core 0 panic");
+            defmt::panic!("Simulated Core 0 panic");
         }
     }
     #[cfg(not(all(target_arch = "arm", target_os = "none")))]
@@ -505,53 +508,129 @@ crate::subcommand_enum! {
     "status, crash"
 }
 
+/// Lifecycle state label for a monitored CPU core in `core status` CLI tables.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+pub enum CoreRowState {
+    /// Core is actively progressing.
+    Running,
+    /// Core exceeded its stall timeout.
+    Stuck,
+    /// Core entered the panic handler.
+    Panicked,
+}
+
+impl CoreRowState {
+    fn label(self) -> crate::cli::table::FixedLabel {
+        match self {
+            Self::Panicked => crate::fixed_label!("Panicked"),
+            Self::Stuck => crate::fixed_label!("Stuck"),
+            Self::Running => crate::fixed_label!("Running"),
+        }
+    }
+}
+
+/// Formatted single-core status row for `core status` CLI output.
+#[derive(Copy, Clone)]
+#[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+pub struct CoreMonitorRow {
+    /// Core index (`0` or `1`).
+    pub cpuid: usize,
+    /// Current core health state.
+    pub state: CoreRowState,
+    /// Last executor progress timestamp in milliseconds.
+    pub last_progress_ms: u32,
+    /// Whether the core is marked stuck.
+    pub stuck: bool,
+    /// Whether the core is marked panicked.
+    pub panicked: bool,
+    /// Configured stall timeout in milliseconds.
+    pub timeout_ms: u32,
+}
+
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+impl defmt::Format for CoreMonitorRow {
+    fn format(&self, fmt: defmt::Formatter) {
+        use crate::cli::table::{PadRight, PairCell};
+        defmt::write!(
+            fmt,
+            "{}{}{}{}{}{}",
+            PadRight(PairCell(crate::fixed_label!("Core"), self.cpuid), 6),
+            PadRight(self.state.label(), 13),
+            PadRight(self.last_progress_ms, 15),
+            PadRight(self.stuck, 7),
+            PadRight(self.panicked, 10),
+            PairCell(self.timeout_ms, crate::fixed_label!("ms"))
+        );
+    }
+}
+
+#[cfg(not(all(target_arch = "arm", target_os = "none", feature = "deferred-strings")))]
+impl core::fmt::Display for CoreMonitorRow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use crate::cli::table::{PadRight, PairCell};
+        write!(
+            f,
+            "{}{}{}{}{}{}",
+            PadRight(PairCell(crate::fixed_label!("Core"), self.cpuid), 6),
+            PadRight(self.state.label(), 13),
+            PadRight(self.last_progress_ms, 15),
+            PadRight(self.stuck, 7),
+            PadRight(self.panicked, 10),
+            PairCell(self.timeout_ms, crate::fixed_label!("ms"))
+        )
+    }
+}
+
 /// Processes Core Monitor diagnostic CLI subcommands.
 pub fn handle_core_monitor_cli<W: embedded_io::Write<Error = E>, E: embedded_io::Error, R>(
     _resolver: &R,
     subcommand: Option<CoreMonitorSubcommand>,
     core: Option<&str>,
     writer: &mut embedded_cli::writer::Writer<'_, W, E>,
-) -> Result<(), &'static str> {
-    use core::fmt::Write as _;
-    let cmd = subcommand.ok_or("Missing core monitor subcommand (expected: status, crash)")?;
+) -> Result<(), crate::cli::DefStr> {
+    let cmd = subcommand.ok_or_else(|| {
+        crate::def_str!("Missing core monitor subcommand (expected: status, crash)")
+    })?;
 
     match cmd {
         CoreMonitorSubcommand::Status => {
-            let _ = writeln!(writer, "Core Monitor Status:");
-            let _ = writeln!(
+            crate::cli_writeln!(writer, "Core Monitor Status:");
+            crate::cli_writeln!(
                 writer,
                 "Core  Status       Last Progress  Stuck  Panicked  Timeout"
             );
-            let _ = writeln!(
+            crate::cli_writeln!(
                 writer,
                 "----------------------------------------------------------"
             );
             for status in CORE_MONITORS.iter().take(NUM_CORES) {
-                let cpuid = status.cpu_id as usize;
-                let status_str = if status.is_panicked() {
-                    "Panicked"
+                let state = if status.is_panicked() {
+                    CoreRowState::Panicked
                 } else if status.is_stuck() {
-                    "Stuck"
+                    CoreRowState::Stuck
                 } else {
-                    "Running"
+                    CoreRowState::Running
                 };
-                let last_prog = status.last_progress();
-                let is_stuck = status.is_stuck();
-                let is_panic = status.is_panicked();
-                let timeout = status.timeout_ms.load(Ordering::Acquire);
-                let _ = writeln!(
-                    writer,
-                    "Core{:<1} {:<12} {:<14} {:<6} {:<9} {}ms",
-                    cpuid, status_str, last_prog, is_stuck, is_panic, timeout
-                );
+                let row = CoreMonitorRow {
+                    cpuid: status.cpu_id as usize,
+                    state,
+                    last_progress_ms: status.last_progress(),
+                    stuck: status.is_stuck(),
+                    panicked: status.is_panicked(),
+                    timeout_ms: status.timeout_ms.load(Ordering::Acquire),
+                };
+                crate::cli_writeln!(writer, "{}", row);
             }
         }
         CoreMonitorSubcommand::Crash => {
-            let core_str = core.ok_or("Missing target core for crash (expected: core0, core1)")?;
+            let core_str = core.ok_or_else(|| {
+                crate::def_str!("Missing target core for crash (expected: core0, core1)")
+            })?;
             let core_id = match core_str {
                 "core0" => 0,
                 "core1" => 1,
-                _ => return Err("Invalid core name (must be core0 or core1)"),
+                _ => return crate::def_err!("Invalid core name (must be core0 or core1)"),
             };
             trigger_core_panic(core_id)?;
         }

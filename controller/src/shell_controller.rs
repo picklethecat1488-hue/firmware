@@ -46,7 +46,7 @@ macro_rules! define_shell_resolver_and_controller {
         pub trait ShellDeviceResolver<C: ShellConfig> {
             $(
                 #[doc = $doc]
-                fn $resolve_fn(&self, name: Option<&str>) -> Result<&mut C::$associated_type, &'static str>;
+                fn $resolve_fn(&self, name: Option<&str>) -> Result<&mut C::$associated_type, ::platform::cli::DefStr>;
 
                 /// Get the list of all registered named devices for this type.
                 fn $field(&self) -> &[$crate::NamedDevice<C::$associated_type>];
@@ -55,11 +55,11 @@ macro_rules! define_shell_resolver_and_controller {
             fn resolve_partition(
                 &self,
                 name: Option<&str>,
-            ) -> Result<$crate::ResolvedPartition<C::Flash>, &'static str>;
+            ) -> Result<$crate::ResolvedPartition<C::Flash>, ::platform::cli::DefStr>;
             /// Lock the shared filesystem scratch buffer for exclusive access.
-            fn lock_fs_buffer(&self) -> Result<FsBufferGuard<'_>, &'static str>;
+            fn lock_fs_buffer(&self) -> Result<FsBufferGuard<'_>, ::platform::cli::DefStr>;
             /// Trigger a panic/crash on a specific core.
-            fn trigger_core_panic(&self, core_id: u32) -> Result<(), &'static str>;
+            fn trigger_core_panic(&self, core_id: u32) -> Result<(), ::platform::cli::DefStr>;
         }
 
         /// Controller responsible for processing shell commands.
@@ -100,7 +100,7 @@ macro_rules! define_shell_resolver_and_controller {
             }
 
             /// Record a completed command failure and emit target defmt failure log.
-            pub fn record_command_failure(&self, err: &str) {
+            pub fn record_command_failure(&self, err: ::platform::cli::DefStr) {
                 self.completed_err_count
                     .set(self.completed_err_count.get().saturating_add(1));
                 $crate::shell_controller::log_failure(err);
@@ -124,14 +124,14 @@ macro_rules! define_shell_resolver_and_controller {
                 &self,
                 devices: &'b [$crate::NamedDevice<D>],
                 name: Option<&str>,
-            ) -> Result<&'b mut D, &'static str> {
+            ) -> Result<&'b mut D, ::platform::cli::DefStr> {
                 let matched = match name {
                     Some(n) => devices.iter().find(|d| d.name == n),
                     None => devices.first(),
                 };
                 matched
                     .map(|d| unsafe { &mut *d.device })
-                    .ok_or("Requested device not found or none registered")
+                    .ok_or_else(|| ::platform::def_str!("Requested device not found or none registered"))
             }
 
             /// Resolves a named partition from a slice of NamedPartition entries.
@@ -139,12 +139,14 @@ macro_rules! define_shell_resolver_and_controller {
             pub fn resolve_partition(
                 &self,
                 name: Option<&str>,
-            ) -> Result<$crate::ResolvedPartition<C::Flash>, &'static str> {
+            ) -> Result<$crate::ResolvedPartition<C::Flash>, ::platform::cli::DefStr> {
                 let matched = match name {
                     Some(n) => self.flash_partitions.iter().find(|p| p.name == n),
                     None => self.flash_partitions.first(),
                 };
-                let p = matched.ok_or("Requested flash partition not found or none registered")?;
+                let p = matched.ok_or_else(|| {
+                    ::platform::def_str!("Requested flash partition not found or none registered")
+                })?;
                 match p.kind {
                     $crate::PartitionKind::Map => Ok($crate::ResolvedPartition::Map(
                         $crate::MapFilesystem(p.partition.start_address..p.partition.end_address),
@@ -163,7 +165,7 @@ macro_rules! define_shell_resolver_and_controller {
         impl<'a, C: ShellConfig> platform::i2c::I2cResolver for ShellController<'a, C> {
             type I2c = C::I2c;
             #[allow(clippy::mut_from_ref)]
-            fn resolve_i2c(&self, name: Option<&str>) -> Result<&mut Self::I2c, &'static str> {
+            fn resolve_i2c(&self, name: Option<&str>) -> Result<&mut Self::I2c, ::platform::cli::DefStr> {
                 self.resolve_device(self.i2c_buses, name)
             }
         }
@@ -172,7 +174,7 @@ macro_rules! define_shell_resolver_and_controller {
 
         impl<'a, C: ShellConfig> ShellDeviceResolver<C> for ShellController<'a, C> {
             $(
-                fn $resolve_fn(&self, name: Option<&str>) -> Result<&mut C::$associated_type, &'static str> {
+                fn $resolve_fn(&self, name: Option<&str>) -> Result<&mut C::$associated_type, ::platform::cli::DefStr> {
                     self.resolve_device(self.$field, name)
                 }
 
@@ -183,22 +185,22 @@ macro_rules! define_shell_resolver_and_controller {
             fn resolve_partition(
                 &self,
                 name: Option<&str>,
-            ) -> Result<$crate::ResolvedPartition<C::Flash>, &'static str> {
+            ) -> Result<$crate::ResolvedPartition<C::Flash>, ::platform::cli::DefStr> {
                 self.resolve_partition(name)
             }
-            fn lock_fs_buffer(&self) -> Result<FsBufferGuard<'_>, &'static str> {
+            fn lock_fs_buffer(&self) -> Result<FsBufferGuard<'_>, ::platform::cli::DefStr> {
                 if self.fs_buffer_locked.get() {
-                    return Err("Filesystem scratch buffer is already locked");
+                    return ::platform::def_err!("Filesystem scratch buffer is already locked");
                 }
                 if unsafe { (&*self.fs_buffer).is_empty() } {
-                    return Err("Filesystem scratch buffer is not configured");
+                    return ::platform::def_err!("Filesystem scratch buffer is not configured");
                 }
                 self.fs_buffer_locked.set(true);
                 Ok(unsafe {
                     FsBufferGuard::new(self.fs_buffer, &self.fs_buffer_locked)
                 })
             }
-            fn trigger_core_panic(&self, core_id: u32) -> Result<(), &'static str> {
+            fn trigger_core_panic(&self, core_id: u32) -> Result<(), ::platform::cli::DefStr> {
                 C::trigger_core_panic(self, core_id)
             }
         }
@@ -257,17 +259,12 @@ macro_rules! parse_command {
         match <$name<'_> as $crate::embedded_cli::service::FromRaw<'_>>::parse($raw.clone()) {
             Ok(c) => c,
             Err(_) => {
-                let mut parent =
-                    |_writer: &mut $crate::embedded_cli::writer::Writer<'_, $W, $E>| Ok(());
-                let help_res = <$name<'_> as $crate::embedded_cli::service::Help>::command_help(
-                    &mut parent,
-                    $raw.clone(),
-                    $writer,
-                );
-                if help_res.is_err() {
-                    let _ = core::writeln!($writer, "Unknown command: '{}'", $raw.name());
-                } else {
-                    $ctrl.print_subcommands_help($raw.name(), $writer);
+                if !$ctrl.print_command_help($raw.name(), $writer) {
+                    ::platform::cli_writeln!(
+                        $writer,
+                        "Unknown command: '{}'",
+                        ::platform::cli::RuntimeStr($raw.name())
+                    );
                 }
                 return Ok(());
             }
@@ -280,7 +277,10 @@ macro_rules! parse_command {
 macro_rules! emit_direct_commands {
     ($name:ident, $proc_name:ident, $ctrl:ident, $writer:ident, [$($variants:tt)*], [$($matches:tt)*]) => {
         /// Generated combined CLI command set.
-        #[derive(Debug, $crate::embedded_cli::Command, Clone, Copy, PartialEq, Eq)]
+        #[allow(missing_docs)]
+        #[derive($crate::embedded_cli::Command, Clone, Copy, PartialEq, Eq)]
+        #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+        #[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(::platform::defmt::Format))]
         pub enum $name<'a> {
             $($variants)*
         }
@@ -293,7 +293,6 @@ macro_rules! emit_direct_commands {
                 cli: &mut $crate::embedded_cli::cli::CliHandle<'_, W, E>,
                 raw: $crate::embedded_cli::command::RawCommand<'c>,
             ) -> Result<(), $crate::embedded_cli::service::ProcessError<'c, E>> {
-                use core::fmt::Write as _;
                 let $ctrl = self;
                 let $writer = cli.writer();
 
@@ -301,20 +300,11 @@ macro_rules! emit_direct_commands {
                 if let Some(help_req) = $crate::embedded_cli::help::HelpRequest::from_command(&raw) {
                     match help_req {
                         $crate::embedded_cli::help::HelpRequest::All => {
-                            let _ = <$name<'_> as $crate::embedded_cli::service::Help>::list_commands($writer);
+                            $ctrl.print_all_commands_help($writer);
                         }
                         $crate::embedded_cli::help::HelpRequest::Command(subcommand) => {
-                            let mut parent = |_writer: &mut $crate::embedded_cli::writer::Writer<'_, W, E>| Ok(());
-                            if let Err($crate::embedded_cli::service::HelpError::UnknownCommand) =
-                                <$name<'_> as $crate::embedded_cli::service::Help>::command_help(
-                                    &mut parent,
-                                    subcommand.clone(),
-                                    $writer,
-                                )
-                            {
-                                let _ = core::writeln!($writer, "\r\nUnknown command");
-                            } else {
-                                $ctrl.print_subcommands_help(subcommand.name(), $writer);
+                            if !$ctrl.print_command_help(subcommand.name(), $writer) {
+                                ::platform::cli_writeln!($writer, "\r\nUnknown command");
                             }
                         }
                     }
@@ -337,7 +327,7 @@ macro_rules! emit_direct_commands {
                     }
                     Err(err) => {
                         $ctrl.record_command_failure(err);
-                        let _ = core::writeln!($writer, "Command failed: {}", err);
+                        ::platform::cli_writeln!($writer, "Command failed: {}", err);
                     }
                 }
                 if $ctrl.has_pending_command() {
@@ -354,7 +344,10 @@ macro_rules! emit_direct_commands {
 macro_rules! emit_wrapper_commands {
     ($name:ident, $proc_name:ident, $ctrl:ident, $writer:ident, [$($variants:tt)*], [$($matches:tt)*]) => {
         /// Generated combined CLI command set.
-        #[derive(Debug, $crate::embedded_cli::Command, Clone, Copy, PartialEq, Eq)]
+        #[allow(missing_docs)]
+        #[derive($crate::embedded_cli::Command, Clone, Copy, PartialEq, Eq)]
+        #[cfg_attr(not(all(target_arch = "arm", target_os = "none")), derive(Debug))]
+        #[cfg_attr(all(target_arch = "arm", target_os = "none"), derive(::platform::defmt::Format))]
         pub enum $name<'a> {
             $($variants)*
         }
@@ -380,7 +373,6 @@ macro_rules! emit_wrapper_commands {
                 cli: &mut $crate::embedded_cli::cli::CliHandle<'_, W, E>,
                 raw: $crate::embedded_cli::command::RawCommand<'d>,
             ) -> Result<(), $crate::embedded_cli::service::ProcessError<'d, E>> {
-                use core::fmt::Write as _;
                 let $ctrl = &mut *self.controller;
                 let $writer = cli.writer();
 
@@ -388,20 +380,11 @@ macro_rules! emit_wrapper_commands {
                 if let Some(help_req) = $crate::embedded_cli::help::HelpRequest::from_command(&raw) {
                     match help_req {
                         $crate::embedded_cli::help::HelpRequest::All => {
-                            let _ = <$name<'_> as $crate::embedded_cli::service::Help>::list_commands($writer);
+                            $ctrl.print_all_commands_help($writer);
                         }
                         $crate::embedded_cli::help::HelpRequest::Command(subcommand) => {
-                            let mut parent = |_writer: &mut $crate::embedded_cli::writer::Writer<'_, W, E>| Ok(());
-                            if let Err($crate::embedded_cli::service::HelpError::UnknownCommand) =
-                                <$name<'_> as $crate::embedded_cli::service::Help>::command_help(
-                                    &mut parent,
-                                    subcommand.clone(),
-                                    $writer,
-                                )
-                            {
-                                let _ = core::writeln!($writer, "\r\nUnknown command");
-                            } else {
-                                $ctrl.print_subcommands_help(subcommand.name(), $writer);
+                            if !$ctrl.print_command_help(subcommand.name(), $writer) {
+                                ::platform::cli_writeln!($writer, "\r\nUnknown command");
                             }
                         }
                     }
@@ -424,7 +407,7 @@ macro_rules! emit_wrapper_commands {
                     }
                     Err(err) => {
                         $ctrl.record_command_failure(err);
-                        let _ = core::writeln!($writer, "Command failed: {}", err);
+                        ::platform::cli_writeln!($writer, "Command failed: {}", err);
                     }
                 }
                 if $ctrl.has_pending_command() {
@@ -474,8 +457,8 @@ macro_rules! declare_shell_commands {
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 /// Log a CLI command.
-pub fn log_command<T: core::fmt::Debug>(cmd: &T) {
-    defmt::info!("received command {:?}", defmt::Debug2Format(cmd));
+pub fn log_command<T: defmt::Format>(cmd: &T) {
+    defmt::info!("received command {:?}", cmd);
 }
 
 #[cfg(not(all(target_arch = "arm", target_os = "none")))]
@@ -494,10 +477,10 @@ pub fn log_success() {}
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 /// Log a failed command execution.
-pub fn log_failure(err: &str) {
+pub fn log_failure(err: platform::cli::DefStr) {
     defmt::error!("command execution failed: {}", err);
 }
 
 #[cfg(not(all(target_arch = "arm", target_os = "none")))]
 /// Mock log a failed command execution on host.
-pub fn log_failure(_err: &str) {}
+pub fn log_failure(_err: platform::cli::DefStr) {}
