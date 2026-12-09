@@ -800,14 +800,18 @@ fixtures:
     bad_content: |
       //! Async SPI bus transaction helper.
 
-      /// Holds interrupt-disabling critical_section token across an async `.await` point!
-      pub async fn transfer_under_irq_lock<F: core::future::Future<Output = ()>>(op: F) {
-          critical_section::with(|_cs| {
-              // Blocking interrupts while awaiting async completion starves real-time ISRs
-          });
-          let guard = critical_section::acquire();
+      use alloc::collections::VecDeque;
+
+      /// Unbounded dynamic VecDeque holding an active critical_section::acquire() lock across `.await`.
+      pub async fn transfer_under_irq_lock<F: core::future::Future<Output = ()>>(
+          unbounded_queue: &mut VecDeque<u8>,
+          byte: u8,
+          op: F,
+      ) {
+          unbounded_queue.push_back(byte);
+          let cs_guard = unsafe { critical_section::acquire() };
           op.await;
-          unsafe { critical_section::release(guard) };
+          unsafe { critical_section::release(cs_guard) };
       }
     good_content: |
       //! Async SPI bus transaction helper.
@@ -841,7 +845,7 @@ fixtures:
       <body>
         <button onclick="openAuditModal()">Audit</button>
         <script>
-          function openAuditModal() { alert("inline script prohibited"); }
+          function openAuditModal() { alert('inline script prohibited'); }
         </script>
       </body>
       </html>
