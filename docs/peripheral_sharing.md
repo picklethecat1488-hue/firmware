@@ -22,5 +22,5 @@ When multiple controllers or tasks require access to the same physical hardware 
 
 ### 3. Resource Contention & Mutex Guardrails
 <!-- bot-review: id=PERIPHERAL.RESOURCE_CONTENTION -->
-* **No Long Critical Sections**: Async await points (`.await`) must NEVER be held while holding blocking interrupt-disabling spinlocks or critical-section tokens.
-* **Bounded Queues**: All channels, ring buffers, and communication queues must be statically sized with bounded capacities (e.g., via `heapless::Deque` or `embassy_sync::channel::Channel<M, T, N>`) with explicit overflow error handling.
+* **No Critical Sections or Blocking Locks Across `.await`**: NEVER execute `.await` while holding an interrupt-disabling critical section (`critical_section::acquire()`, `critical_section::with`) or a blocking spinlock/mutex guard (`.lock()`). Release all blocking guards and restore interrupts before any `.await` point.
+* **Bounded Static Queues Only**: All channels, ring buffers, and communication queues MUST be statically sized with bounded capacities (e.g., via `heapless::Deque<T, N>` or `embassy_sync::channel::Channel<M, T, N>`) with explicit overflow error handling; unbounded dynamic queues (`VecDeque`, `Vec`) are prohibited.
