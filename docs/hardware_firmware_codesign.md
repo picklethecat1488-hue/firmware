@@ -1,3 +1,4 @@
+<!-- bot-review: ignore-doc reason="Hardware BOM and component qualification reference" -->
 # Hardware-Firmware Co-Design & Downselection Architecture
 
 ## Architectural Purpose

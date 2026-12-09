@@ -1,6 +1,7 @@
 # Embedded Logging, Tracing & Host Diagnostic Tools
 
 ## Architectural Purpose
+<!-- bot-review: workflow-only -->
 To provide deterministic, zero-allocation structured telemetry on embedded targets and robust host tooling for real-time firmware debugging, filesystem inspection, and RTT tracing.
 
 ---
@@ -8,6 +9,7 @@ To provide deterministic, zero-allocation structured telemetry on embedded targe
 ## Core Invariants
 
 ### 1. Embedded Logging & Deferred `.elf` String Formatting (`deferred-strings`)
+<!-- bot-review: id=LOGGING.DEFERRED_STRINGS -->
 * **defmt Instrumentation**: Instrument all async tasks, controller loops, state machine transitions, and application entry points using `defmt` logging macros (`defmt::info!`, `defmt::debug!`, `defmt::warn!`, `defmt::error!`) for startup, heartbeat ticks, and command processing.
 * **Default `deferred-strings` Feature & Bringup Fallback**: Target crates (`platform`, `rp2040`, `peripheral`, `controller`, `board`, `cat_detector`) enable `deferred-strings` by default (`default = ["deferred-strings"]`). Under `deferred-strings`, all CLI responses, help menus, ASCII banners, error strings, and target panics are interned into the unallocated `.defmt` `0 (INFO)` section of the `.elf` file (`VMA = 0`, zero target `.rodata` bytes, zero `core::fmt` symbols in `.text`). Passing `--no-default-features` during new-architecture bringup cleanly falls back to plain UTF-8 `core::fmt::Write` CLI output and `PanicInfo::message()` SRAM crash formatting without code changes.
 * **Deferred CLI & Error Primitives (`platform::cli`)**:
@@ -21,12 +23,14 @@ To provide deterministic, zero-allocation structured telemetry on embedded targe
   4. Validates compile-time string literals, `defmt-parser` format specifiers (`{=u8:02x}`, `{:#04x}`, `{=istr}`, etc.), and exact placeholder-to-argument arity across all `defmt`, `tracing`, `cli_writeln!`, `def_str!`, and `def_err!` invocations.
 
 ### 2. Consolidated Tracing Facade & Domain-Scoped Trace Modes
+<!-- bot-review: id=LOGGING.TRACING_FACADE -->
 * **Platform Facade**: Always use the consolidated tracing facade module `use crate::tracing;` (which re-exports `platform::tracing`).
 * **No External Tracing Crate**: Do NOT import the standard crates.io `tracing` crate directly in target code, as it requires dynamic heap allocation (`alloc`) and runtime string buffers incompatible with bare-metal `no_std` constraints.
 * **Instrument Skip Rules & Domain Tagging**: When annotating methods with `#[tracing::instrument]`, do NOT list `self` in the `skip(...)` attribute. Annotate sensor peripheral/controller methods with `#[tracing::instrument(domain = "sensor")]` (and future audio paths with `domain = "audio"`) so `PERF` mode (`--features trace-perf`) captures all non-sensor execution spans and CPU usage while excluding sensor spans, whereas `SENSOR` mode (`--features trace-sensors`) emits real-time measured sensor reports only (`platform::tracing::trace_sensor_report`) with zero span overhead.
 * **Target Selection, `TRACE` Tab & External Viewers (`Perfetto` vs `Rerun`)**: `tools/host.py` embeds `FirmwareTraceMode` (`None`, `Sensor`, `Perf`, `Audio`) in `.program_metadata`, streams structured `HostCliEvent::Trace` records into the **`TRACE`** workstation tab (with a separate hovering bottom playback/zoom/filter trackbar), exports `.csv` and `.perfetto.json` files to disk, opens **`PERF`** traces in `ui.perfetto.dev` (**🚀 Open in Perfetto**), and streams **`SENSOR`** / **`AUDIO`** traces directly into Rerun via `rerun-sdk` (**🚀 Open in Rerun** / `python tools/host.py trace open-rerun`).
 
 ### 3. Host Diagnostic & Debugging Tooling
+<!-- bot-review: workflow-only -->
 * **Filesystem Inspection (`tools/host_fs` / `cargo host-fs`)**: Host-based Flash filesystem debugging, sequential storage inspection, directory tree walks, and raw partition read/write operations must be performed using `tools/host_fs`:
   ```bash
   # List files in sequential flash storage:
@@ -106,6 +110,7 @@ To provide deterministic, zero-allocation structured telemetry on embedded targe
 ---
 
 ## 4. Multi-Transport Wire Protocol (`_XER_WIRE` Wrapping `_SEGGER_RTT`, UART & BLE)
+<!-- bot-review: workflow-only -->
 
 The firmware and `tools/host_cli` communicate over a unified `0x00`-delimited **COBS + `CRC-16-CCITT`** packet-multiplexed wire protocol (`::wire` workspace crate in `platform/src/wire/`), driven by stream descriptors (`[[boards.<board>.streams]]` in `board/board.toml`) emitted into `.program_metadata_elf` (**0 B** target Flash, exact compile-time `[u8; ELF_METADATA_LEN]` sizing). By default, `::wire` binds a zero-SRAM `DummyWireEndpoint` (`DUMMY_WIRE_ENDPOINT`); when `"swd"` is selected in `board.toml` `streams` and `wire/swd-rtt` is enabled, `generated_board.rs.jinja` emits `::wire::declare_swd_rtt_transport!` + `init_wire_runtime()` (`platform/src/wire/rtt.rs`) so `_XER_WIRE` wraps `_SEGGER_RTT` Channel 0 Up (`36,864` B) and Down (`512` B) in target SRAM, while pure byte pipes (`BytePipeWireTransport` for serial UART and BLE GATT NUS) carry the exact same COBS+CRC16 packets and in-band `WireControlOp` control frames (`StatusSnapshot`, `QueryStatus`, `NegotiateMtu`, `MtuAck`, `Ping`, `PingAck`):
 
