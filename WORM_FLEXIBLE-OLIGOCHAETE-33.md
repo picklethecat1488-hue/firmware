@@ -15,3 +15,4 @@ In Nightly run 48215784138 (job 148003109039), XERXES Per-Rule Compliance Suite 
 
 - [ ] Inspect single-process (-n 0) slow LLM compliance invocation and mamba setup in nightly.yml | `ag -C 3 'test_bot_review_rules_slow|use-mamba|actions/cache/' .github/workflows/nightly.yml` <!-- id:82904d3c -->
 - [ ] Inspect split actions/cache/restore@v4 and always() actions/cache/save@v4 steps in ci-gate.yml | `ag -C 4 'actions/cache/' .github/workflows/ci-gate.yml` <!-- id:d0fdf48c -->
+- [ ] Verify XERXES documentation rule index compatibility across AGENTS.md & docs/*.md | `python tools/bot_review.py --check-docs` <!-- id:b32e0893 -->
