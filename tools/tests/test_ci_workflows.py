@@ -38,21 +38,57 @@ def test_ci_gate_workflow_concurrency_and_triggers() -> None:
     py_steps = py_job.get("steps", [])
     bot_step = next((s for s in py_steps if "tools/bot_review.py --ci" in s.get("run", "")), None)
     assert bot_step is not None, "ci-gate.yml validate-python must run 'python tools/bot_review.py --ci'"
-    model_cache_step = next(
-        (s for s in py_steps if "forge_bot_review" in str(s.get("with", {}).get("path", ""))),
+    model_restore_step = next(
+        (
+            s
+            for s in py_steps
+            if s.get("uses", "").startswith("actions/cache/restore")
+            and "forge_bot_review" in str(s.get("with", {}).get("path", ""))
+        ),
         None,
     )
-    assert model_cache_step is not None, "ci-gate.yml validate-python must cache ~/.cache/forge_bot_review/models"
-    assert model_cache_step.get("with", {}).get("save-always") is True, (
-        "GGUF model cache step must set save-always: true so failed reviews still persist model weights"
-    )
-    hunk_cache_step = next(
-        (s for s in py_steps if "bot_review_cache.sqlite" in str(s.get("with", {}).get("path", ""))),
+    model_save_step = next(
+        (
+            s
+            for s in py_steps
+            if s.get("uses", "").startswith("actions/cache/save")
+            and "forge_bot_review" in str(s.get("with", {}).get("path", ""))
+        ),
         None,
     )
-    assert hunk_cache_step is not None, "ci-gate.yml validate-python must cache target/bot_review_cache.sqlite"
-    assert hunk_cache_step.get("with", {}).get("save-always") is True, (
-        "Hunk evaluation cache step must set save-always: true so partial/failed runs persist evaluated hunks"
+    assert model_restore_step is not None and model_save_step is not None, (
+        "ci-gate.yml must use split actions/cache/restore@v4 + actions/cache/save@v4 for GGUF weights"
+    )
+    assert "always()" in str(model_save_step.get("if", "")), (
+        "GGUF model cache/save step must use always() so failed reviews still persist downloaded weights"
+    )
+    assert all("save-always" not in s.get("with", {}) for s in py_steps), (
+        "ci-gate.yml must not use deprecated actions/cache save-always input"
+    )
+
+    hunk_restore_step = next(
+        (
+            s
+            for s in py_steps
+            if s.get("uses", "").startswith("actions/cache/restore")
+            and "bot_review_cache.sqlite" in str(s.get("with", {}).get("path", ""))
+        ),
+        None,
+    )
+    hunk_save_step = next(
+        (
+            s
+            for s in py_steps
+            if s.get("uses", "").startswith("actions/cache/save")
+            and "bot_review_cache.sqlite" in str(s.get("with", {}).get("path", ""))
+        ),
+        None,
+    )
+    assert hunk_restore_step is not None and hunk_save_step is not None, (
+        "ci-gate.yml must use split actions/cache/restore@v4 + actions/cache/save@v4 for target/bot_review_cache.sqlite"
+    )
+    assert "always()" in str(hunk_save_step.get("if", "")), (
+        "Hunk evaluation cache/save step must use always() so partial/failed runs persist evaluated hunks"
     )
 
     nightly_data = yaml.safe_load(
@@ -62,6 +98,30 @@ def test_ci_gate_workflow_concurrency_and_triggers() -> None:
     assert bot_job is not None, "nightly.yml must define dedicated 'bot-rule-compliance' job"
     assert not bot_job.get("continue-on-error"), "bot-rule-compliance job must not suppress failures"
     assert bot_job.get("timeout-minutes", 0) > 0, "nightly.yml bot-rule-compliance must define timeout-minutes"
+
+    bot_steps = bot_job.get("steps", [])
+    assert all("save-always" not in s.get("with", {}) for s in bot_steps), (
+        "nightly.yml must not use deprecated actions/cache save-always input"
+    )
+    slow_step = next((s for s in bot_steps if "test_bot_review_rules_slow.py" in s.get("run", "")), None)
+    assert slow_step is not None, "nightly.yml bot-rule-compliance must execute test_bot_review_rules_slow.py"
+    slow_cmd_lines = [
+        ln.strip() for ln in slow_step.get("run", "").splitlines() if "test_bot_review_rules_slow.py" in ln
+    ]
+    assert slow_cmd_lines and any(("-n 0" in ln or "-n 1" in ln) for ln in slow_cmd_lines), (
+        "WORM-FLEXIBLE-OLIGOCHAETE-33: test_bot_review_rules_slow.py must pass '-n 0' or '-n 1' to override "
+        "pyproject.toml '-n auto' and prevent multi-worker Llama OpenMP thread oversubscription"
+    )
+
+    for job_name in ("test-python", "bot-rule-compliance"):
+        n_steps = nightly_data.get("jobs", {}).get(job_name, {}).get("steps", [])
+        conda_step = next((s for s in n_steps if "setup-miniconda" in s.get("uses", "")), None)
+        assert conda_step is not None, f"nightly.yml {job_name} must configure setup-miniconda"
+        conda_with = conda_step.get("with", {})
+        assert conda_with.get("use-mamba") is True, f"nightly.yml {job_name} must enable use-mamba: true"
+        assert "auto-activate-base" not in conda_with, (
+            f"nightly.yml {job_name} must not pass deprecated auto-activate-base"
+        )
 
 
 def test_environment_yml_and_workflows_support_async_device_harness() -> None:

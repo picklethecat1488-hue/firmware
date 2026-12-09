@@ -64,9 +64,11 @@ jobs:
       - name: Setup Miniconda
         uses: conda-incubator/setup-miniconda@v3
         with:
+          mamba-version: "*"
+          channels: conda-forge
           activate-environment: firmware-env
           environment-file: environment.yml
-          auto-activate-base: false
+          use-mamba: true
 
       - name: Run Ruff & JavaScript Lint Checks
         shell: bash -el {0}
@@ -99,23 +101,32 @@ jobs:
       - name: Setup Miniconda
         uses: conda-incubator/setup-miniconda@v3
         with:
+          mamba-version: "*"
+          channels: conda-forge
           activate-environment: firmware-env
           environment-file: environment.yml
-          auto-activate-base: false
+          use-mamba: true
 
-      - name: Cache Offline Bot Review GGUF Model
-        uses: actions/cache@v4
+      - name: Restore Offline Bot Review GGUF Model
+        id: cache-bot-model
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/forge_bot_review/models
           key: gguf-qwen2.5-coder-3b-724fb256bec1ff06
-          save-always: true
 
       - name: Run XERXES Documentation & Per-Rule LLM Compliance Tests
         shell: bash -el {0}
         run: |
           python tools/bot_review.py prefetch
           pytest tools/tests/test_doc_bot_compatibility.py
-          pytest --timeout=900 -m "slow" tools/tests/test_bot_review_rules_slow.py
+          pytest -n 0 --timeout=900 -m "slow" tools/tests/test_bot_review_rules_slow.py
+
+      - name: Save Offline Bot Review GGUF Model
+        if: always() && steps.cache-bot-model.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/forge_bot_review/models
+          key: ${{ steps.cache-bot-model.outputs.cache-primary-key }}
 
   build-host-tools:
     name: Build Host Tools for ${{ matrix.os }}
