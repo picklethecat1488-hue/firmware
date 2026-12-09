@@ -275,6 +275,10 @@ impl MotorReader for ConfigurableMotorCtrl {
     async fn read_motor_rpm(&mut self) -> Result<u32, PeripheralError> {
         Ok(2750)
     }
+
+    async fn read_hall_rpm(&mut self, _sample_when_idle: bool) -> Result<u32, PeripheralError> {
+        Ok(2680)
+    }
 }
 
 impl MotorWriter for ConfigurableMotorCtrl {
@@ -585,6 +589,10 @@ fn test_deferred_thermal_battery_motor_led_fs_and_sensor_table_formatting() {
     // 5. Motor, LED, and System CLI output & `DefStr` error reporting
     let motor_out = dispatch_line(&mut cli, &out_buf, &mut proc, "motor speed 65");
     assert!(motor_out.contains("Motor current: 480 mA"));
+    let rpm_out = dispatch_line(&mut cli, &out_buf, &mut proc, "motor rpm");
+    assert!(rpm_out.contains("Motor speed: 2750 RPM (hall: 2680 RPM)"));
+    let hall_out = dispatch_line(&mut cli, &out_buf, &mut proc, "motor hall");
+    assert!(hall_out.contains("Hall sensor: 2680 RPM"));
     let bypass_out = dispatch_line(&mut cli, &out_buf, &mut proc, "motor safety-bypass on");
     assert!(bypass_out.contains("Safety bypass set to true."));
 

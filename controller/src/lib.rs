@@ -229,6 +229,11 @@ pub trait MotorReader {
     async fn read_motor_rpm(&mut self) -> Result<u32, PeripheralError> {
         Ok(0)
     }
+
+    /// Read raw Hall sensor rotational speed in RPM without open-loop estimation fallback.
+    async fn read_hall_rpm(&mut self, _sample_when_idle: bool) -> Result<u32, PeripheralError> {
+        Ok(0)
+    }
 }
 
 impl MotorReader for () {
@@ -237,6 +242,10 @@ impl MotorReader for () {
     }
 
     async fn read_motor_rpm(&mut self) -> Result<u32, PeripheralError> {
+        Err(PeripheralError::NotImplemented)
+    }
+
+    async fn read_hall_rpm(&mut self, _sample_when_idle: bool) -> Result<u32, PeripheralError> {
         Err(PeripheralError::NotImplemented)
     }
 }

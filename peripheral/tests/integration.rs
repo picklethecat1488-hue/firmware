@@ -401,6 +401,43 @@ fn test_hall_sensor_pulse_counting_and_rpm() {
     // Direct override test
     sensor.set_rpm(3500);
     assert_eq!(sensor.read_rpm(), Ok(3500));
+
+    // Active-low unipolar Hall switch (KY-003 with Pull::Up): idle HIGH at boot/reset must NOT count a phantom pulse
+    pin_state.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut pullup_sensor = peripheral::hall_sensor::HallSensor::new(MockPin {
+        is_high: &pin_state,
+    });
+    assert!(pullup_sensor.poll_state().is_ok());
+    assert_eq!(pullup_sensor.pulse_count(), 0);
+
+    // 3 magnet passes (1 full revolution of 3-lobe hub): HIGH -> LOW (magnet in front) -> HIGH (magnet leaves)
+    for _ in 0..3 {
+        pin_state.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(pullup_sensor.poll_state().is_ok());
+        pin_state.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(pullup_sensor.poll_state().is_ok());
+    }
+    assert_eq!(pullup_sensor.pulse_count(), 3);
+    pullup_sensor.update_rpm(100);
+    assert_eq!(pullup_sensor.read_rpm(), Ok(600));
+
+    // Reciprocal real-time read_rpm(): first isolated edge must NOT emit a false RPM spike,
+    // and a second edge 125 ms later (3 pulses/rev) must report ~160 RPM within ±5 RPM.
+    pullup_sensor.reset();
+    pin_state.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(pullup_sensor.read_rpm(), Ok(0));
+    pin_state.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(pullup_sensor.read_rpm(), Ok(0));
+
+    std::thread::sleep(std::time::Duration::from_millis(125));
+    pin_state.store(false, std::sync::atomic::Ordering::SeqCst);
+    let _ = pullup_sensor.read_rpm();
+    pin_state.store(true, std::sync::atomic::Ordering::SeqCst);
+    let measured = pullup_sensor.read_rpm().unwrap();
+    assert!(
+        (145..=170).contains(&measured),
+        "Expected ~160 RPM from 125ms reciprocal period, got {measured}"
+    );
 }
 
 struct SpyI2c<'a> {
