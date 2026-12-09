@@ -11,6 +11,10 @@
 
 In Nightly run 48260759416 (job 148153741700), the first 24/27 rules passed in 15m06s and the 2.03 GB GGUF cache saved cleanly, but rule #25 (PERIPHERAL.RESOURCE_CONTENTION) returned 0 findings on CPU because its bad_content fixture contained an empty decoy critical_section::with(|_cs| {}) block closing before op.await and docs/peripheral_sharing.md did not explicitly name critical_section::acquire() / .lock() guards across .await. Additionally, on CPU rule #26 (VCS_REVIEW.JINJA2_TEMPLATES) hit max_tokens=1536 due to unescaped HTML attribute quotes inside GBNF JSON strings, truncating the closing ']}' and causing _parse_llm_findings_json to discard an otherwise valid MUST_FIX finding.
 
+#### Attached Commits
+
+- `de9f28f1`
+
 #### Review Tasks & Functional Checklist
 
 - [ ] Verify XERXES documentation rule index compatibility across AGENTS.md and docs/*.md | `python tools/bot_review.py --check-docs` <!-- id:c73fd3e0 -->
