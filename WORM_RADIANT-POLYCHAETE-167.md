@@ -10,3 +10,7 @@
 #### Description
 
 Cross-patch BUG-STRIDULATING-MOSQUITO-827 from hardware into firmware so bot_reviewer.py stays 100% byte-identical: (1) auto-suppress machine-generated source files containing '@generated' or 'Generated automatically via' headers in the first 15 lines; (2) route prose .md/.txt files strictly to AGENTS.PERSONAL_PRIVACY and .txt.j2/.md.j2 non-HTML templates to AGENTS.PERSONAL_PRIVACY + VCS_REVIEW.JINJA2_TEMPLATES; (3) increase MAX_RULES_CHARS_PER_BATCH to 32000 and MAX_HUNK_ADDED_LINES_PER_CHUNK to 160 so routed rule catalogs fit in a single KV-cached pass per chunk.
+
+#### Review Tasks & Functional Checklist
+
+- [ ] Run XERXES offline diff compliance review on HEAD commit | `python tools/bot_review.py --revision HEAD` <!-- id:fcfefe5a -->
