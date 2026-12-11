@@ -14,3 +14,4 @@ Cross-patch BUG-STRIDULATING-MOSQUITO-827 from hardware into firmware so bot_rev
 #### Review Tasks & Functional Checklist
 
 - [ ] Run XERXES offline diff compliance review on HEAD commit | `python tools/bot_review.py --revision HEAD` <!-- id:fcfefe5a -->
+- [ ] Verify byte-identical bot_reviewer.py synchronization between firmware and hardware | `diff -u tools/dashboard/provider/code_review/bot_reviewer.py ../hardware/provider/code_review/bot_reviewer.py` <!-- id:746024de -->
