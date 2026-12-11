@@ -651,3 +651,60 @@ def test_parse_llm_findings_json_salvages_max_tokens_truncated_output() -> None:
     assert salvaged[0].start_line == 4
     assert salvaged[0].end_line == 7
     assert "<script>" in salvaged[0].violating_code
+
+
+def test_generated_files_and_prose_template_routing_skip_redundant_batches(tmp_path: Path) -> None:
+    """Verify generated codegen files make 0 LLM calls, prose/text templates scope rules, and rule catalogs fit in 1 batch."""
+    doc_idx = DocumentationIndex(WORKSPACE_ROOT)
+
+    # 1. Markdown/text docs containing domain words like 'wiring' route strictly to AGENTS.PERSONAL_PRIVACY
+    deck_rules = [r.rule_id for r in doc_idx.route_rules_for_file("docs/pcb_wiring_overview.md")]
+    assert deck_rules == ["AGENTS.PERSONAL_PRIVACY"]
+
+    # 2. Non-HTML .txt.j2 / .md.j2 summary templates route only privacy + Jinja2 template rules, while .html.j2 keeps JS_STYLE
+    txt_j2_rules = {r.rule_id for r in doc_idx.route_rules_for_file("tools/dashboard/templates/summary_report.txt.j2")}
+    assert txt_j2_rules == {"AGENTS.PERSONAL_PRIVACY", "VCS_REVIEW.JINJA2_TEMPLATES"}
+    html_j2_rules = {r.rule_id for r in doc_idx.route_rules_for_file("tools/dashboard/templates/code_review.html.j2")}
+    assert "JS_STYLE.CANONICAL_LAYOUT" in html_j2_rules
+    assert "VCS_REVIEW.JINJA2_TEMPLATES" in html_j2_rules
+
+    # 3. Full routed rule set for Rust controller files fits in a single KV-cached rule batch
+    rs_rules = doc_idx.route_rules_for_file("controller/src/motor_controller.rs")
+    assert len(rs_rules) >= 15
+    assert len(_partition_rule_batches(rs_rules)) == 1
+
+    # 4. Auto-generated files ('@generated' or 'Generated automatically via' header) skip LLM evaluation (0 calls)
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    _init_temp_firmware_git_repo(repo_dir)
+    backend = _DeterministicRuleBackend()
+    reviewer = BotDiffReviewer(
+        repo_root=repo_dir,
+        backend=backend,
+        cache=BotReviewCache(tmp_path / "cache.sqlite"),
+        review_store=SQLiteReviewStore(tmp_path / "review.sqlite"),
+        feedback_dir=tmp_path / "feedback",
+        use_cache=False,
+    )
+    gen_lines = [
+        "// @generated automatically by tools/code_gen -- do not edit manually.",
+        "pub fn delay_stub() {",
+        "    cortex_m::asm::delay(1000);",
+        "}",
+    ]
+    gen_chunk = DiffChunkModel(
+        file_path="controller/src/generated_dispatch.rs",
+        diff_text="@@ -0,0 +1,4 @@\n" + "\n".join(f"+{ln}" for ln in gen_lines),
+        numbered_context="\n".join(f"L{i}: {ln}" for i, ln in enumerate(gen_lines, start=1)),
+        added_lines=[1, 2, 3, 4],
+        start_line=1,
+        end_line=4,
+    )
+    res = reviewer.evaluate_chunks(
+        revision="working",
+        file_lines_map={"controller/src/generated_dispatch.rs": gen_lines},
+        chunks=[gen_chunk],
+    )
+    assert res.llm_calls == 0
+    assert backend.calls == 0
+    assert res.suppressed_count == 1
