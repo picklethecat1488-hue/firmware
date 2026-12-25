@@ -2590,3 +2590,54 @@ def test_ensure_feedback_worktree_migration(tmp_path: Path) -> None:
     # 6. Verify idempotency
     res_second = engine.ensure_feedback_worktree()
     assert res_second is True
+
+
+def test_save_worm_only_rewrites_dirty_feedback_file(tmp_path: Path) -> None:
+    """Verify POST /api/worms passes dirty_bug_ids=[worm.id] so untouched WORM_*.md files are not rewritten."""
+    import os
+
+    repo_dir, _ = create_isolated_git_repo(tmp_path)
+    server = DashboardServer(
+        host="127.0.0.1",
+        port=0,
+        repo_root=repo_dir,
+        bind_and_activate=True,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    time.sleep(0.1)
+
+    try:
+        base_url = server.get_url()
+
+        def _post(path: str, payload: dict) -> dict:
+            req = urllib.request.Request(
+                f"{base_url}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                assert resp.status == 200
+                return json.loads(resp.read().decode("utf-8"))
+
+        _post("/api/worms", {"id": "WORM-ALPHA-1", "title": "Alpha", "status": "OPEN", "severity": "LOW"})
+        _post("/api/worms", {"id": "WORM-BETA-2", "title": "Beta", "status": "OPEN", "severity": "LOW"})
+
+        alpha_md = repo_dir / "feedback" / "WORM_ALPHA-1.md"
+        beta_md = repo_dir / "feedback" / "WORM_BETA-2.md"
+        assert alpha_md.exists() and beta_md.exists()
+
+        alpha_worm = server.worm_server.database.get_worm("WORM-ALPHA-1")
+        assert alpha_worm is not None
+        alpha_worm.title = "Alpha unsaved"
+        old_mtime = time.time() - 60.0
+        os.utime(alpha_md, (old_mtime, old_mtime))
+
+        _post("/api/worms", {"id": "WORM-BETA-2", "title": "Beta updated", "status": "RESOLVED", "severity": "LOW"})
+        assert abs(alpha_md.stat().st_mtime - old_mtime) < 1e-2
+        assert "Alpha unsaved" not in alpha_md.read_text(encoding="utf-8")
+        assert "Beta updated" in beta_md.read_text(encoding="utf-8")
+    finally:
+        server.shutdown()
+        server.server_close()
