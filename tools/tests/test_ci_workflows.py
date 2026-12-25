@@ -30,14 +30,18 @@ def test_ci_gate_workflow_concurrency_and_triggers() -> None:
     assert "reopened" in types
     assert "merge_group" in (on_dict or {}), "ci-gate.yml must trigger on merge_group"
 
-    py_job = data.get("jobs", {}).get("validate-python", {})
-    assert py_job.get("timeout-minutes", 0) > 0, "ci-gate.yml validate-python must define timeout-minutes"
-    assert data.get("jobs", {}).get("validate", {}).get("timeout-minutes", 0) > 0, (
-        "ci-gate.yml validate must define timeout-minutes"
+    jobs = data.get("jobs", {})
+    for job_name in ("validate", "lint-python-js", "test-python", "xerxes-review", "validate-python"):
+        assert job_name in jobs, f"ci-gate.yml must define '{job_name}' job"
+        assert jobs[job_name].get("timeout-minutes", 0) > 0, f"ci-gate.yml {job_name} must define timeout-minutes"
+
+    py_job = jobs["validate-python"]
+    assert {"lint-python-js", "test-python", "xerxes-review"}.issubset(set(py_job.get("needs", []))), (
+        "validate-python aggregator job must depend on lint-python-js, test-python, and xerxes-review"
     )
-    py_steps = py_job.get("steps", [])
+    py_steps = jobs["xerxes-review"].get("steps", [])
     bot_step = next((s for s in py_steps if "tools/bot_review.py --ci" in s.get("run", "")), None)
-    assert bot_step is not None, "ci-gate.yml validate-python must run 'python tools/bot_review.py --ci'"
+    assert bot_step is not None, "ci-gate.yml xerxes-review must run 'python tools/bot_review.py --ci'"
     model_restore_step = next(
         (
             s
@@ -62,7 +66,8 @@ def test_ci_gate_workflow_concurrency_and_triggers() -> None:
     assert "always()" in str(model_save_step.get("if", "")), (
         "GGUF model cache/save step must use always() so failed reviews still persist downloaded weights"
     )
-    assert all("save-always" not in s.get("with", {}) for s in py_steps), (
+    all_steps = [s for j in jobs.values() for s in j.get("steps", [])]
+    assert all("save-always" not in s.get("with", {}) for s in all_steps), (
         "ci-gate.yml must not use deprecated actions/cache save-always input"
     )
 
