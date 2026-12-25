@@ -410,8 +410,8 @@ def test_large_hunk_and_rule_batching_bounds_context() -> None:
     assert synth_batch_cap <= MAX_RULES_CHARS_PER_BATCH
 
 
-def test_sapling_stacked_pr_ci_revision_scopes_to_single_pr_diff(tmp_path: Path, monkeypatch) -> None:
-    """Verify `_resolve_ci_revision` diffs only the stacked PR's own commit(s) while preserving multi-commit feature PRs."""
+def test_sapling_stacked_pr_ci_revision_evaluates_full_stack(tmp_path: Path, monkeypatch) -> None:
+    """Verify `_resolve_ci_revision` evaluates the full unmerged stack from `origin/<base>` for Sapling and feature PRs."""
     tools_dir = WORKSPACE_ROOT / "tools"
     if str(tools_dir) not in sys.path:
         sys.path.insert(0, str(tools_dir))
@@ -449,7 +449,7 @@ def test_sapling_stacked_pr_ci_revision_scopes_to_single_pr_diff(tmp_path: Path,
     ev_file = tmp_path / "event.json"
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(ev_file))
 
-    # 1. Stacked Sapling PR #103 targeting main diffs only pr102..pr103 (NOT main..pr103)
+    # 1. Stacked Sapling PR #103 targeting main evaluates the full stack main..pr103
     ev_file.write_text(
         json.dumps(
             {
@@ -462,7 +462,7 @@ def test_sapling_stacked_pr_ci_revision_scopes_to_single_pr_diff(tmp_path: Path,
         ),
         encoding="utf-8",
     )
-    assert bot_review_cli._resolve_ci_revision(None, None, repo_root=repo_dir) == f"{pr102_sha}..{pr103_sha}"
+    assert bot_review_cli._resolve_ci_revision(None, None, repo_root=repo_dir) == f"{main_sha}..{pr103_sha}"
 
     # 2. Bottom Sapling PR #101 diffs main..pr101
     ev_file.write_text(
@@ -515,7 +515,7 @@ def test_sapling_stacked_pr_ci_revision_scopes_to_single_pr_diff(tmp_path: Path,
         capture_output=True,
     )
     # Even when pull_request.base.sha is a stale `--no-ff` merge commit (`stale_merge_base_sha`),
-    # pr103 must diff only pr102..pr103 and pr102 must diff only pr101..pr102.
+    # pr103 evaluates the full unmerged stack pr101..pr103 and pr102 evaluates pr101..pr102.
     ev_file.write_text(
         json.dumps(
             {
@@ -528,7 +528,7 @@ def test_sapling_stacked_pr_ci_revision_scopes_to_single_pr_diff(tmp_path: Path,
         ),
         encoding="utf-8",
     )
-    assert bot_review_cli._resolve_ci_revision(None, None, repo_root=repo_dir) == f"{pr102_sha}..{pr103_sha}"
+    assert bot_review_cli._resolve_ci_revision(None, None, repo_root=repo_dir) == f"{pr101_sha}..{pr103_sha}"
 
     ev_file.write_text(
         json.dumps(
