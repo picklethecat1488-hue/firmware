@@ -791,3 +791,89 @@ def test_xerxes_excludes_cad_and_binary_assets_and_sorts_shared_rule_prefixes(tm
     reviewer.evaluate_chunks(revision="working", file_lines_map=file_map, chunks=chunks)
     rule_tuples = [rt for _fp, rt in call_order]
     assert rule_tuples == sorted(rule_tuples)
+
+
+def test_ci_cpu_preset_and_max_llm_calls_bound_xerxes_review(tmp_path: Path, monkeypatch) -> None:
+    """Verify ci-cpu preset resolves the 0.5B GGUF model, disables grammar when requested, and caps LLM calls."""
+    from provider.code_review.bot_reviewer import (
+        CI_CPU_GGUF_FILENAME,
+        DEFAULT_GGUF_FILENAME,
+        LlamaCppBackend,
+        resolve_active_gguf_spec,
+        resolve_default_model_path,
+    )
+
+    monkeypatch.delenv("BOT_REVIEW_MODEL_PRESET", raising=False)
+    monkeypatch.delenv("BOT_REVIEW_MODEL_PATH", raising=False)
+    assert resolve_active_gguf_spec()[0] == DEFAULT_GGUF_FILENAME
+    assert resolve_default_model_path().name == DEFAULT_GGUF_FILENAME
+
+    monkeypatch.setenv("BOT_REVIEW_MODEL_PRESET", "ci-cpu")
+    assert resolve_active_gguf_spec()[0] == CI_CPU_GGUF_FILENAME
+    assert resolve_default_model_path().name == CI_CPU_GGUF_FILENAME
+
+    captured_kwargs: list[dict] = []
+
+    class _FakeLlama:
+        def create_chat_completion(self, **kwargs):
+            captured_kwargs.append(kwargs)
+            return {"choices": [{"message": {"content": '{"findings": []}'}}]}
+
+    monkeypatch.setenv("BOT_REVIEW_DISABLE_GRAMMAR", "1")
+    monkeypatch.setenv("BOT_REVIEW_MAX_OUTPUT_TOKENS", "128")
+    backend = LlamaCppBackend(model_path=tmp_path / "dummy.gguf", auto_prefetch=False)
+    monkeypatch.setattr(backend, "_get_llama", lambda: _FakeLlama())
+    sample_chunk = DiffChunkModel(
+        file_path="controller/src/a.rs",
+        diff_text="@@ -0,0 +1,1 @@\n+pub const A: u32 = 1;",
+        numbered_context="L1: pub const A: u32 = 1;",
+        added_lines=[1],
+        start_line=1,
+        end_line=1,
+    )
+    backend.evaluate_chunk(bot_name="XERXES", repo_name="firmware", chunk=sample_chunk, rules=[])
+    assert len(captured_kwargs) == 1
+    assert "response_format" not in captured_kwargs[0]
+    assert captured_kwargs[0]["max_tokens"] == 128
+
+    repo_dir = tmp_path / "cap_repo"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    _init_temp_firmware_git_repo(repo_dir)
+    (repo_dir / "AGENTS.md").write_text(
+        "# Rules\n\n### 1. Code Rule\n<!-- bot-review: id=AGENTS.CODE_RULE -->\n* Keep code typed.\n",
+        encoding="utf-8",
+    )
+    calls = 0
+
+    class _CountingBackend:
+        backend_id = "mock-counting-v1"
+
+        def evaluate_chunk(self, *, bot_name, repo_name, chunk, rules):
+            nonlocal calls
+            calls += 1
+            return []
+
+    reviewer = BotDiffReviewer(
+        repo_root=repo_dir,
+        backend=_CountingBackend(),
+        cache=BotReviewCache(tmp_path / "cap_cache.sqlite"),
+        review_store=SQLiteReviewStore(tmp_path / "cap_review.sqlite"),
+        feedback_dir=tmp_path / "cap_feedback",
+        use_cache=True,
+    )
+    cap_chunks = [
+        DiffChunkModel(
+            file_path=f"controller/src/f{i}.rs",
+            diff_text=f"@@ -0,0 +1,1 @@\n+pub const V{i}: u32 = {i};",
+            numbered_context=f"L1: pub const V{i}: u32 = {i};",
+            added_lines=[1],
+            start_line=1,
+            end_line=1,
+        )
+        for i in range(4)
+    ]
+    file_map = {f"controller/src/f{i}.rs": [f"pub const V{i}: u32 = {i};"] for i in range(4)}
+    monkeypatch.setenv("BOT_REVIEW_MAX_LLM_CALLS", "2")
+    res = reviewer.evaluate_chunks(revision="working", file_lines_map=file_map, chunks=cap_chunks)
+    assert res.llm_calls == 2
+    assert calls == 2
