@@ -31,9 +31,21 @@ def test_ci_gate_workflow_concurrency_and_triggers() -> None:
     assert "merge_group" in (on_dict or {}), "ci-gate.yml must trigger on merge_group"
 
     jobs = data.get("jobs", {})
-    for job_name in ("validate", "lint-python-js", "test-python", "xerxes-review", "validate-python"):
+    expected_rust_jobs = ("lint-rust", "test-rust-debug", "test-rust-release", "build-firmware")
+    for job_name in (
+        *expected_rust_jobs,
+        "validate",
+        "lint-python-js",
+        "test-python",
+        "xerxes-review",
+        "validate-python",
+    ):
         assert job_name in jobs, f"ci-gate.yml must define '{job_name}' job"
         assert jobs[job_name].get("timeout-minutes", 0) > 0, f"ci-gate.yml {job_name} must define timeout-minutes"
+
+    assert set(expected_rust_jobs).issubset(set(jobs["validate"].get("needs", []))), (
+        "validate aggregator job must depend on all parallel Rust CI gate jobs"
+    )
 
     py_job = jobs["validate-python"]
     assert {"lint-python-js", "test-python", "xerxes-review"}.issubset(set(py_job.get("needs", []))), (
@@ -127,6 +139,64 @@ def test_ci_gate_workflow_concurrency_and_triggers() -> None:
         assert "auto-activate-base" not in conda_with, (
             f"nightly.yml {job_name} must not pass deprecated auto-activate-base"
         )
+
+
+def test_sharded_workflows_and_unique_artifacts() -> None:
+    """Verify ci-gate, nightly, and release workflows shard Rust/test jobs with unique artifact names."""
+    expected_shards_by_wf = {
+        "ci-gate.yml": ("lint-rust", "test-rust-debug", "test-rust-release", "build-firmware", "validate"),
+        "nightly.yml": (
+            "lint-rust",
+            "test-rust-debug",
+            "test-rust-release",
+            "lint-python-js",
+            "test-python",
+            "bot-rule-compliance",
+            "build-host-tools",
+            "build",
+        ),
+        "release.yml": (
+            "lint-rust",
+            "lint-python-js",
+            "test-rust-debug",
+            "test-rust-release",
+            "validate",
+            "build-host-tools",
+            "build-and-release",
+        ),
+    }
+
+    for wf_name, req_jobs in expected_shards_by_wf.items():
+        wf_data = yaml.safe_load((WORKSPACE_ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8"))
+        wf_jobs = wf_data.get("jobs", {})
+        for job_name in req_jobs:
+            assert job_name in wf_jobs, f"{wf_name} must define sharded job '{job_name}'"
+            assert wf_jobs[job_name].get("timeout-minutes", 0) > 0, f"{wf_name} {job_name} must define timeout-minutes"
+
+        artifact_names = [
+            s.get("with", {}).get("name")
+            for j in wf_jobs.values()
+            for s in j.get("steps", [])
+            if s.get("uses", "").startswith("actions/upload-artifact")
+        ]
+        assert len(artifact_names) == len(set(artifact_names)), (
+            f"{wf_name} has duplicate upload-artifact names: {artifact_names}"
+        )
+
+    nightly_data = yaml.safe_load(
+        (WORKSPACE_ROOT / ".github" / "workflows" / "nightly.yml").read_text(encoding="utf-8")
+    )
+    assert nightly_data.get("concurrency", {}).get("cancel-in-progress") is True
+    nightly_needs = set(nightly_data["jobs"]["build"].get("needs", []))
+    assert {"lint-rust", "test-rust-debug", "test-rust-release", "lint-python-js", "test-python"}.issubset(
+        nightly_needs
+    )
+
+    release_data = yaml.safe_load(
+        (WORKSPACE_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    )
+    release_validate_needs = set(release_data["jobs"]["validate"].get("needs", []))
+    assert {"lint-rust", "lint-python-js", "test-rust-debug", "test-rust-release"}.issubset(release_validate_needs)
 
 
 def test_environment_yml_and_workflows_support_async_device_harness() -> None:
