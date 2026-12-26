@@ -1144,7 +1144,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 worm.attachments = [WormAttachmentModel(**a) for a in data["attachments"]]
             worm.updated_at = now_str
 
-        self.server.worm_server.save_and_sync()
+        self.server.worm_server.save_and_sync(dirty_bug_ids=[worm.id])
         self._send_json(worm.model_dump(mode="json"))
 
     def _handle_delete_worm(self, data: Dict[str, Any]) -> None:
