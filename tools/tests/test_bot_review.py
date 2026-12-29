@@ -991,6 +991,37 @@ def test_drops_ungrounded_empty_and_generic_placeholder_findings(tmp_path: Path)
     assert parsed[0].rule_id == "MCU_DECOUPLING.TIMING_DELAY"
     assert parsed[0].message == "Avoid fixed CPU cycle delays."
 
+    # Truncated/corrupted trailing message with a grounded violating_code + matching analysis is recovered
+    truncated_grounded = (
+        '{"analysis": "VIOLATION (LOGGING.DEFERRED_STRINGS L12): Uses forbidden println!.", '
+        '"findings": [{"rule_id": "LOGGING.DEFERRED_STRINGS", "severity": "MUST_FIX", '
+        '"start_line": 12, "end_line": 12, "violating_code": "println!("}, '
+        '"message\\": " , "original_lines\\": " ]} '
+    )
+    recovered = _parse_llm_findings_json(truncated_grounded)
+    assert len(recovered) == 1
+    assert recovered[0].rule_id == "LOGGING.DEFERRED_STRINGS"
+    assert recovered[0].violating_code == "println!("
+    assert "Uses forbidden println!" in recovered[0].message
+
+    # Grounded violating_code without analysis still synthesizes a specific anchored message
+    grounded_no_analysis = json.dumps(
+        {
+            "findings": [
+                {
+                    "rule_id": "LOGGING.DEFERRED_STRINGS",
+                    "severity": "MUST_FIX",
+                    "start_line": 12,
+                    "end_line": 12,
+                    "violating_code": "println!(",
+                }
+            ]
+        }
+    )
+    recovered_no_analysis = _parse_llm_findings_json(grounded_no_analysis)
+    assert len(recovered_no_analysis) == 1
+    assert "println!(" in recovered_no_analysis[0].message
+
     repo_root = tmp_path / "repo"
     _init_temp_firmware_git_repo(repo_root)
 
